@@ -1,0 +1,29 @@
+// Underload (Nest, EuroSys'22): in each 4 ms interval, CPUs that ran something minus
+// the most that ran at the same time. Everything is summed in the kernel; one line at exit.
+// Only 4 CPUs (0-3).
+BEGIN { @b[0] = 0; @b[1] = 0; @b[2] = 0; @b[3] = 0; @used = 0; @under = 0; @n = 0; printf("READY\n"); }
+tracepoint:sched:sched_switch {
+  if (args.next_pid != 0) { @u[cpu] = 1; }
+  if (args.prev_pid == 0) {
+    @b[cpu] = 1;
+    @wake = count();
+    $n = @b[0] + @b[1] + @b[2] + @b[3];
+    if ($n > @mx[cpu]) { @mx[cpu] = $n; }
+  } else if (args.next_pid == 0) { @b[cpu] = 0; }
+}
+interval:us:4000 {
+  $u = @u[0] + @u[1] + @u[2] + @u[3];
+  $m = @mx[0];
+  if (@mx[1] > $m) { $m = @mx[1]; }
+  if (@mx[2] > $m) { $m = @mx[2]; }
+  if (@mx[3] > $m) { $m = @mx[3]; }
+  if ($u > $m) { @under += $u - $m; }
+  @used += $u; @n += 1;
+  $r = @b[0] + @b[1] + @b[2] + @b[3];
+  @u[0] = @b[0]; @u[1] = @b[1]; @u[2] = @b[2]; @u[3] = @b[3];
+  @mx[0] = $r; @mx[1] = 0; @mx[2] = 0; @mx[3] = 0;
+}
+END {
+  printf("RESULT n %d used %d under %d\n", @n, @used, @under);
+  clear(@b); clear(@u); clear(@mx); clear(@used); clear(@under); clear(@n);
+}

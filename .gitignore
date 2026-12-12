@@ -1,0 +1,21 @@
+# upstream scx clone (see README) and third-party workloads
+/scx/
+/bench/src/
+# build output
+/bench/pingpong
+/bench/rpc
+/bench/sockecho
+/bench/fibo
+*.bpf.o
+__pycache__/
+*.pyc
+# scheduler logs written next to recordings, and the agent's decision log
+kev_decisions.jsonl
+*.sched.log
+# LaTeX build output
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/main.bib

@@ -1,0 +1,492 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% CSE 506 final project report (5 pages maximum, including references).
+% USENIX 2019 template (usenix2019_v3.sty), unmodified.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage{usenix2019_v3}
+
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{amsmath}
+% let long URLs in the references break at hyphens
+\expandafter\def\expandafter\UrlBreaks\expandafter{\UrlBreaks\do\-}
+
+% inlined bib file
+\usepackage{filecontents}
+
+%-------------------------------------------------------------------------------
+\begin{filecontents}{\jobname.bib}
+%-------------------------------------------------------------------------------
+@InProceedings{bouron18:battle,
+  author    = {Bouron, Justinien and Chevalley, Sebastien and Lepers, Baptiste and
+               Zwaenepoel, Willy and Gouicem, Redha and Lawall, Julia and
+               Muller, Gilles and Sopena, Julien},
+  title     = {The Battle of the Schedulers: {FreeBSD} {ULE} vs. {Linux} {CFS}},
+  booktitle = {USENIX Annual Technical Conference (ATC)},
+  year      = 2018
+}
+@Misc{kernel:schedext,
+  title  = {Extensible Scheduler Class (sched\_ext)},
+  author = {{Linux kernel documentation}},
+  note   = {\url{https://docs.kernel.org/scheduler/sched-ext.html}}
+}
+@Misc{scx:repo,
+  title  = {sched-ext/scx},
+  author = {{sched\_ext project}},
+  note   = {\url{https://github.com/sched-ext/scx}, commit 5e758e9}
+}
+@Misc{mos:arxiv,
+  title  = {Mixture-of-Schedulers: An Adaptive Scheduling Agent as a Learned Router for Expert Policies},
+  author = {Wang, Xinbo and Jia, Shian and Huang, Ziyang and Cao, Jing and Song, Mingli},
+  note   = {arXiv:2511.11628},
+  year   = 2025
+}
+@Misc{schedcp:arxiv,
+  title  = {Towards Agentic {OS}: An {LLM} Agent Framework for {Linux} Schedulers},
+  author = {Zheng, Yusheng and Hu, Yanpeng and Zhang, Wei and Quinn, Andi},
+  note   = {arXiv:2509.01245},
+  year   = 2025
+}
+@Article{rice76:algsel,
+  author  = {Rice, John R.},
+  title   = {The Algorithm Selection Problem},
+  journal = {Advances in Computers},
+  volume  = 15,
+  pages   = {65--118},
+  year    = 1976
+}
+@Misc{meta:ads,
+  title  = {Modernizing the {Meta} Ads Service with an Open Source Kernel Scheduler},
+  author = {{Meta Engineering}},
+  note   = {Engineering blog. \url{https://engineering.fb.com/2026/07/13/ml-applications/modernizing-the-meta-ads-service-with-an-open-source-kernel-scheduler/}},
+  year   = 2026
+}
+@Misc{vernet23:eevdf,
+  author = {David Vernet},
+  title  = {Re: {[PATCH 00/17]} sched: {EEVDF} using latency-nice},
+  note   = {LKML. \url{https://lore.kernel.org/lkml/20230410031350.GA49280@maniforge/}},
+  year   = 2023
+}
+\end{filecontents}
+
+%-------------------------------------------------------------------------------
+\begin{document}
+%-------------------------------------------------------------------------------
+
+\date{}
+\title{\Large \bf DmSelect: Decision Model Meta Scheduler}
+
+\author{
+{\rm Kevin Darby}\\
+Stony Brook University
+}
+
+\maketitle
+
+%-------------------------------------------------------------------------------
+\begin{abstract}
+No single CPU scheduler performs best on every workload, and the best choice also
+depends on what the user cares about. This project introduces dm\_select (decision-model
+select), a system that lets the user state their goal in plain English and then picks the
+scheduler for them while the machine runs. A userspace agent describes the running system in
+text and asks Jev, a fast decision model, which of five policies fits the goal. The policies
+live inside one \texttt{sched\_ext} scheduler, \texttt{scx\_mux}, so switching takes 0.2\,ms
+instead of the 0.56--2.2\,s needed to reload a scheduler. In live tests the agent reduced tail
+latency to 0.90$\times$ that of the best single scheduler and followed a workload that changed
+twice. Because every part of the decision is text, adding a scheduler requires no retraining:
+a new policy, \texttt{pair}, was added with one paragraph of description and one new
+measurement, and Jev chose it in 98\% of the cases it was built for and in none of the
+others. A 4-billion-parameter local model did slightly better than Jev on common workloads, but
+was worse at reading the new signal.
+\end{abstract}
+
+\section{Introduction}
+The paper \emph{The Battle of the Schedulers}~\cite{bouron18:battle} showed that there
+is no clear winner between FreeBSD's ULE and Linux's CFS. Each scheduler performed
+better on certain workloads, but worse on others. It seems EEVDF is also not a silver
+bullet: testing it on Meta's main web server, David Vernet found that ``it appears as
+though EEVDF regresses these workloads rather substantially''~\cite{vernet23:eevdf}.
+
+\texttt{sched\_ext}~\cite{kernel:schedext} makes it possible to load a new scheduler as
+a BPF program at run time, and the \texttt{scx} project~\cite{scx:repo} already offers
+many of them, each tuned for a different kind of load. However, choosing an optimal one
+requires deep knowledge of the workload, and the right choice depends on the goal. For
+example, on one of the test workloads \texttt{cosmos} gives the best tail latency while
+\texttt{bpfland} gives the best throughput.
+
+This project lets the user state the goal in plain English, such as ``keep the slowest
+1\% of this program's responses fast,'' and lets dm\_select choose the scheduler. The user has
+full control: the goal, the list of schedulers, and the description of when each one
+should be used are all text that the user can edit.
+
+This paper makes three contributions. First, \texttt{scx\_mux} is a single
+\texttt{sched\_ext} scheduler that holds five policies and switches between them in
+0.2\,ms instead of reloading. Second, a userspace agent turns the user's goal and the
+state of the system into questions for the Jev decision model. Third, \texttt{pair} is a
+new scheduling policy for threads that take turns, and it tests whether Jev picks a
+scheduler it has never seen from a description alone.
+
+\section{Background}
+\subsection{sched\_ext}
+A \texttt{sched\_ext} scheduler is a set of BPF callbacks that the kernel calls at each
+scheduling event. \texttt{select\_cpu} picks a CPU for a task that is waking up, and it
+runs on the CPU of the thread that woke it. \texttt{enqueue} places a runnable task into
+a dispatch queue with a time slice, and \texttt{dispatch} fills an idle CPU from those
+queues. \texttt{running} and \texttt{stopping} are called when a task starts and stops
+running. Only one scheduler can be attached at a time. If a runnable task waits too long
+(5\,s in \texttt{scx\_mux}) or the scheduler hits an error, the kernel ejects it and falls
+back to EEVDF.
+
+\subsection{Jev}
+Jev is a ``System One'' decision model. Unlike an LLM, it does not write an answer token
+by token. A request contains a \emph{state} written in text and a set of named
+\emph{questions}, and for each yes/no question Jev returns the probability of ``yes'' in
+about 0.1\,s. Jev needs no training for a new task: everything it knows about the
+schedulers comes from their descriptions. This is what makes the user's control
+possible, since changing the goal or adding a scheduler is only a change to text. This
+project uses \texttt{jev-1.14.0}.
+
+\section{Design and Implementation}
+\begin{figure}
+\centering
+\begin{tikzpicture}[font=\footnotesize, box/.style={draw, rounded corners, align=center, minimum height=8mm},
+                    >=Stealth]
+  \node[box, minimum width=30mm] (k) {\texttt{scx\_mux} (BPF)\\routes callbacks\\to the active policy};
+  \node[box, above=5mm of k, minimum width=30mm] (pol) {cosmos, bpfland, beerland,\\nest, pair};
+  \node[box, below=5mm of k, minimum width=30mm] (it) {BPF task iterators:\\thread counters,\\who woke whom};
+  \node[box, right=13mm of k] (a) {Userspace agent\\(real-time)};
+  \node[box, right=10mm of a] (j) {Jev\\(remote)};
+  \node[box, above=5mm of a, xshift=8mm] (u) {user: goal,\\descriptions};
+  \draw[->] (k) -- (pol);
+  \draw[->] (a) -- node[above] {set} (k);
+  \draw[->] (u) -- (a);
+  \draw[->] (it.east) -| node[below, pos=.25] {counters} (a.south);
+  \draw[->] ([yshift=2mm]a.east) -- node[above] {state} ([yshift=2mm]j.west);
+  \draw[->] ([yshift=-2mm]j.west) -- node[below] {P(yes)} ([yshift=-2mm]a.east);
+\end{tikzpicture}
+\caption{\label{fig:arch} Overview. The user writes the goal and the scheduler
+descriptions. Every 3\,s the agent reads the system, asks Jev one yes/no question per policy,
+and tells \texttt{scx\_mux} which policy to run.}
+\end{figure}
+
+\subsection{Scheduler Switching}
+\label{sec:switch}
+The first version of dm\_select switched schedulers by stopping one scheduler process and
+starting the next, which is the only option \texttt{sched\_ext} provides. Detaching waits for
+the kernel to move every task back to EEVDF, and attaching loads and verifies the BPF
+programs and initializes every task. Both steps run as normal processes that compete with
+the load, and no \texttt{sched\_ext} scheduler is attached at all, so the machine
+falls back to the EEVDF scheduler in the meantime. The agent itself is on the slow path and decides only every few seconds; a
+slow switch matters because the workload runs under EEVDF until it finishes, not because
+decisions must be fast.
+
+Instead, \texttt{scx\_mux} combines every policy into a single BPF program and uses a
+switch statement to call the callbacks of the active policy, which is stored in a global
+variable. Each policy has state that must stay up to date to avoid a large initialization
+cost when it takes over. Therefore, \texttt{scx\_mux} acts as a man in the middle and routes
+the callbacks as follows:
+\begin{itemize}
+\item Setup and teardown callbacks go to every policy.
+\item Decision callbacks (\texttt{select\_cpu}, \texttt{enqueue}) go to the active
+  policy, which becomes the owner of the task.
+\item Running and stopping callbacks go to the policy that owns the task, so each policy
+  sees a consistent sequence of events, even across a switch.
+\end{itemize}
+After a switch, each CPU first lets the previous policy dispatch the tasks it still has
+queued. A switch is therefore a single write to the global variable, the next scheduling
+decision on every CPU already uses the new policy, and no task runs under EEVDF during a
+switch.
+
+The upstream schedulers (\texttt{cosmos}, \texttt{bpfland}, \texttt{beerland} and
+\texttt{nest}) are used without changes to their scheduling logic. A header turns their
+callbacks into regular BPF functions, which required about 90 lines of wrapper code per
+scheduler. The fifth policy, \texttt{pair}, was written for this project
+(Section~\ref{sec:pair}).
+
+\subsection{Userspace Agent}
+\label{sec:agent}
+The loader for \texttt{scx\_mux} attaches the BPF program and listens on a Unix socket
+for \texttt{set} \emph{policy} and \texttt{status} commands, so a person, a script or
+the userspace agent can switch the policy. The agent is a Python process configured with
+three pieces of text: a goal, a list of policies, and a description for each policy. Every
+3\,s it reads the scheduling counters of every thread, writes a description of the system,
+asks Jev one question per policy, and switches when the same policy wins twice in a row.
+
+Measuring the system was harder than asking the model. At first the agent read \texttt{/proc}
+for every thread, which under heavy load stretched the time between decisions to 15\,s.
+It was replaced with a BPF task iterator that reads every thread's counters in one pass in
+0.2--2\,ms. Additionally, the agent runs in the real-time scheduling class with a CPU-time
+limit, because otherwise the very scheduler it is judging could starve it.
+
+\subsection{Prompt Design}
+The state contains one line for each busy program and one for the whole system, followed
+by the user's goal:
+
+\begin{quote}\footnotesize
+Group B: 2 threads using 0.99 of 4 CPUs, each sleeps after 201 us of work, runs 201 us
+at a time, preempted 1 times/s per thread, waits 205 us for a CPU each time it is ready.
+[\dots] Whole system: some task was waiting for a CPU 55\% of the time [\dots]. Goal:
+finish all the work in as little total time as possible.
+\end{quote}
+
+\noindent Each policy is asked as its own question: ``Is $p$ the best scheduler for this?
+$p$: \emph{Choose when \dots\ Avoid when \dots}''. The goal is free text; two were
+evaluated, ``finish all the work in as little total time as possible'' and ``keep the
+slowest 1\% of \emph{program}'s responses as fast as possible, even if total work slows
+down.'' Initially Jev was very unsure, giving each policy roughly equal probability. The
+following decisions, all made on tuning tests, fixed this:
+\begin{itemize}
+\item One yes/no question per policy instead of one multiple-choice question. With a list,
+  the choice depended on the order of the options: across five orderings Jev picked the
+  same policy 77\% of the time, and a small local model as little as 15\%.
+\item Descriptions of behavior instead of program names, so the model cannot simply
+  memorize tests.
+\item A line for the whole system and the name of the program the goal refers to, which
+  brought Jev to 1.11$\times$ (throughput) and 1.45$\times$ (tail latency) slowdown on the
+  tuning tests.
+\item Leaving out information that made it worse: measurements taken under earlier
+  policies, past examples, and threshold words such as ``over 1\,ms''.
+\end{itemize}
+
+\subsection{pair: A Niche Scheduler}
+\label{sec:pair}
+To show that dm\_select can be extended, a small new scheduler was written for a case
+that the other policies handle poorly. Two threads that take turns, such as a request and
+its reply, spend most of a short round trip on scheduling. When thread $A$ wakes $B$ and
+then sleeps, most schedulers place $B$ on a different CPU. That CPU may first have to
+wake up, and $B$'s data is still in $A$'s cache.
+
+\texttt{pair} starts from a simple first-come queue with 20\,ms slices, in which a waking
+thread goes straight to an idle CPU if there is one, and adds one thing. In
+\texttt{select\_cpu} it records which thread woke each thread. Two threads that have woken
+each other 8 times in a row are considered a pair. When one member of a pair wakes the
+other, the woken thread is placed first on the waker's CPU and receives the rest of the
+waker's time slice. Since the pair shares one slice, it cannot keep a CPU for more than
+20\,ms and starve other tasks.
+
+Adding \texttt{pair} to dm\_select took one paragraph of description and one new
+measurement. The description begins ``Choose when two threads take turns: each wakes the
+other thousands of times per second, does only microseconds of work, and goes straight to
+sleep after waking it.'' The measurement is the partner tracking, which runs under every
+policy and adds a line such as:
+
+\begin{quote}\footnotesize
+Its threads are woken 379566 times/s each: 100\% of the time by the same thread as the
+time before, 100\% by the thread they themselves woke last. After waking another thread,
+a thread goes straight to sleep 100\% of the time and keeps working 0\% of the time.
+\end{quote}
+
+\section{Evaluation}
+\subsection{Setup}
+All experiments ran on a 4-vCPU KVM virtual machine running Linux 6.18.15, with its
+vCPUs pinned to dedicated host cores. Each configuration was run 3 times in shuffled order,
+and medians are reported. The workloads are 14 programs (hackbench, sysbench, the NAS
+Parallel Benchmarks, zstd, and \texttt{schbench} and \texttt{cyclictest} next to
+background load). Each test is scored under the goal it measures: \texttt{cyclictest} by
+p99 latency, hackbench and sysbench by throughput, and \texttt{schbench} under both. Tests
+where all policies differ by less than 10\% are left out, since the choice cannot matter
+there. For \texttt{pair}, small programs were written in which two threads take turns
+(ping-pong over pipes, a socket echo, and an RPC through a mutex), together with
+look-alikes where \texttt{pair} should lose (more work per message, rings of 3--5 threads),
+run alone or next to 2--4 CPU-bound ``hogs.''
+
+The baseline is \texttt{bpfland}, the best single scheduler on these tests, since choosing
+schedulers is only useful if it beats picking one good scheduler. The \emph{slowdown} of a
+choice is its policy's result divided by the best policy's result. The prompts were tuned
+on tuning tests only, each held-out set was chosen before it was recorded, and a set that
+led to a change was treated as tuning data afterwards.
+
+\subsection{Choosing Matters}
+\begin{figure}[t]
+\centering
+\input{fig_heatmap}
+\caption{\label{fig:heatmap} Every policy on every held-out test: its median result divided by
+the best policy's (1 = best; thr = throughput goal, p99 = tail goal). dm\_select is Jev's
+choice on the states the agent saw.}
+\end{figure}
+
+Figure~\ref{fig:heatmap} shows that each of the four upstream policies is the best on some
+test, and each is 26--1176$\times$ slower than the best on another. dm\_select stays within
+1.4$\times$ of the best on 7 of 13 tests; its worst choices are on
+\texttt{cyclic\_sysbench\_t8} (5.1$\times$) and \texttt{schbench} (1.6--2.5$\times$).
+
+\subsection{Live Results}
+\begin{table}
+\centering
+\footnotesize
+\begin{tabular}{|l|r|r|}
+\hline
+vs \texttt{bpfland} fixed & tail (7) & throughput (6) \\
+\hline
+Agent & 0.90 & 0.94 \\
+best per test & 0.28 & 0.75 \\
+\hline
+\end{tabular}
+\caption{\label{tab:live} Live results on held-out tests (lower is better), the mean of
+two sessions of 3 runs each. Throughput is time per unit of work.}
+\end{table}
+
+Table~\ref{tab:live} shows the live results on the 13 tests, each starting from
+\texttt{bpfland}. The agent reduces tail latency to 0.90$\times$ and time per unit of work
+to 0.94$\times$. Its result varied between the two sessions (0.83 and 0.95 for tail
+latency) while the best policy per test did not (0.28 and 0.29), so the variation comes
+from the agent's choices rather than the machine. Tail latency is where switching matters
+most: a few seconds on the wrong scheduler ruins the 99th percentile of the whole run. The
+agent does not reach the best scheduler per test. It switches late, about 10\,s into a
+40\,s run, because the named program must be running and two answers must agree, and on
+some tests it picks the wrong policy (Section~\ref{sec:discussion}).
+
+To test switching more than once, one 60\,s run changed workload twice: ping-pong next to
+four hogs, then \texttt{sysbench} with 24 threads, then \texttt{schbench} with 12 workers,
+20\,s each, with a different best policy in each phase. Starting from \texttt{bpfland},
+the agent switched 3--5 times per run and finished 1.75$\times$ slower than the best fixed
+policy for each phase, against 1.79$\times$ for always \texttt{pair}, 2.6--7.1$\times$ for
+the other fixed policies, and 11.7$\times$ for staying on \texttt{bpfland}. Most of its
+remaining cost is the \texttt{schbench} phase, where it chose \texttt{cosmos}.
+
+\subsection{Overhead of Switching and Combining}
+\begin{table}
+\centering
+\footnotesize
+\begin{tabular}{|l|r|r|}
+\hline
+ms & idle & under load \\
+\hline
+reload (stop + start) & 563 (600) & 2206 (7978) \\
+\quad of which no scheduler attached & 345 (354) & 1590 (2010) \\
+\texttt{scx\_mux} switch & 0.22 (0.37) & 36 (292) \\
+\hline
+\end{tabular}
+\caption{\label{tab:switch} Time to switch policies in milliseconds: median of 15 switches,
+with the slowest in parentheses. The load is four CPU-bound \texttt{openssl} processes and
+\texttt{hackbench}; under load, most of an \texttt{scx\_mux} switch is the loader waiting
+for a CPU.}
+\end{table}
+
+Table~\ref{tab:switch} shows that a switch in \texttt{scx\_mux} takes 0.22\,ms, against
+0.56--2.2\,s to reload, 0.35--1.6\,s of it under EEVDF. Combining the policies costs little. Against the
+upstream schedulers run on their own, \texttt{bpfland} inside \texttt{scx\_mux} was within
+1\% on ping-pong, \texttt{hackbench} and \texttt{schbench}, and \texttt{cosmos} was within
+2\% on ping-pong and \texttt{schbench} but 4--7\% slower on \texttt{hackbench} and
+\texttt{sysbench}.
+
+\subsection{Adding a Scheduler: pair}
+\label{sec:evalpair}
+\texttt{pair} wins in its niche and loses outside it. On an idle machine the four other
+policies we tested place the two ping-pong threads on different CPUs, so each handoff wakes an idle
+vCPU, which requires an exit to the hypervisor; \texttt{pair} takes 2.54\,$\mu$s per round
+trip against 17.3\,$\mu$s for the best other policy, close to the 2.46\,$\mu$s of both
+threads pinned to one CPU. This gap is likely smaller on real hardware, but the point holds: a scheduler written
+for one narrow case can join the menu, and dm\_select uses it only where it helps. Next to four hogs
+it takes 2.66\,$\mu$s against 3.68\,$\mu$s (\texttt{cosmos}) and 1268\,$\mu$s
+(\texttt{bpfland}), and each hog still received 4.63 of 6 CPU-seconds. When each side
+computes for 200\,$\mu$s per message, the work can no longer overlap on two CPUs and
+\texttt{pair} is 1.85$\times$ slower; a ring of three threads never forms a pair.
+
+
+The partner line is what makes \texttt{pair} visible. Without it, ``2 threads, each
+sleeps after 1\,$\mu$s of work'' fits a pair, a ring and many-to-many messaging equally
+well. On the held-out \texttt{pair} tests, Jev's choices were 1.09$\times$ slower than the
+best policy per test with the line and 3.65$\times$ without it, against 1.17$\times$ for
+always using \texttt{pair}. With the line it picked \texttt{pair} in 98\% of the cases
+where it should and never where it should not, against 11\% without it. Live on the same tests, starting from \texttt{bpfland}, the agent switched to
+\texttt{pair} in all 9 runs where it helps and reached 0.28$\times$ \texttt{bpfland}'s round
+trip against 0.25$\times$ for the best policy per test. It never chose \texttt{pair} in the
+78 live runs of Section~4.3.
+
+\subsection{Does the Model Matter?}
+\begin{table}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{|l|r|r|}
+\hline
+ & Jev & H2O (4B) \\
+\hline
+general: tail / throughput & 0.95 / 0.93 & 0.83 / 0.82 \\
+\texttt{pair} held-out tests & 0.28 & 0.32 \\
+changing workload & 1.75 & 1.70 \\
+time per decision & 0.13\,s & 0.9\,s \\
+\hline
+\end{tabular}
+\caption{\label{tab:h2o} Jev against the local H2O model (lower is better), from one
+session. Results are relative to \texttt{bpfland} fixed; the changing workload is relative
+to the best fixed policy per phase.}
+\end{table}
+
+To test whether a hosted model is needed, the agent was also run with H2O, an open
+4-billion-parameter language model served on a separate machine with an NVIDIA RTX 2060
+Super GPU, connected over Ethernet, and asked the same yes/no
+questions (Table~\ref{tab:h2o}). On the general tests H2O did slightly better than Jev on both
+tail latency and throughput, even though each decision took about 0.9\,s instead of 0.13\,s. Jev was better
+on the \texttt{pair} tests.
+
+\section{Discussion}
+\paragraph{Text as the control surface.} Because the goal and the policy descriptions are
+plain text, the user controls the agent without retraining it. A user who cares about one
+program names it in the goal, and a user with a new scheduler writes a paragraph. A
+trained picker would need every workload recorded again with \texttt{pair} before it could
+ever choose it.
+
+\paragraph{Why the two models differ.} Jev's yes answers are spread out: its top choice
+leads the second by a median of 0.15. H2O answers yes to almost everything (median lead
+0.045), so its choice follows a habit, \texttt{cosmos} next to CPU-bound threads and
+\texttt{pair} otherwise, that happens to suit several tests but ignores what the state says.
+For example, H2O chose \texttt{cosmos} for the ping-pong next to four hogs, where
+\texttt{pair} is twice as fast. The text interface therefore works with a small model on
+common workloads, but reading a new signal such as the partner line favors the larger
+model.
+
+\paragraph{What text cannot do.}\label{sec:discussion} Jev can only choose based on what the
+state shows. \texttt{pair} was invisible until its signal was measured, so a niche that
+the agent cannot observe will not be found. Descriptions also compete with each other. On
+\texttt{cyclic\_sysbench\_t8}, \texttt{bpfland}'s description (``threads constantly lock,
+hand over or yield'') and \texttt{beerland}'s (``computing threads that stop often to wait
+for each other'') both fit; Jev's answers tie at 0.52 and 0.53, and choosing
+\texttt{beerland} costs 8.6$\times$.
+
+\paragraph{Limitations.} Each configuration was run only 3 times, so per-test differences
+under about 20\% are noise, and Jev sometimes answers the same state differently (two asks
+of the same state disagreed on the top choice 8\% of the time). All tests ran on one small
+virtual machine, which inflates \texttt{pair}'s idle advantage. Only two goals were
+evaluated, and the \texttt{pair} test sets are built around its niche, which is why always
+using \texttt{pair} scores well on them.
+
+\section{Related Work}
+Choosing among algorithms per input is the algorithm selection problem~\cite{rice76:algsel},
+where a selector is judged against the single best algorithm and a perfect per-input
+choice, as in Table~\ref{tab:live}. Mixture-of-Schedulers~\cite{mos:arxiv} applies it to
+\texttt{sched\_ext}: an offline-trained classifier recognizes the workload type and a
+calibrated table maps it to a scheduler, so a new scheduler needs new training data.
+SchedCP~\cite{schedcp:arxiv} uses LLM agents to analyze a workload and then configure or
+generate a \texttt{sched\_ext} scheduler, rather than choosing among fixed ones while the
+machine runs. Meta reported 28\% lower 99th-percentile latency by writing a scheduler for
+one service~\cite{meta:ads}, the opposite approach: one workload, one custom scheduler.
+
+\section{Conclusion}
+dm\_select demonstrates that the Linux scheduler can be chosen continuously from goals
+written in plain English. Combining every policy into one \texttt{sched\_ext} program makes
+switching nearly free (0.2\,ms instead of 0.56--2.2\,s), and the agent reduced tail latency
+to 0.90$\times$ that of the best single scheduler. A new scheduler joined with one paragraph
+of text and one new measurement. The hard part of a niche scheduler is making its niche
+visible to the model. Future work includes testing
+goals written by other users and preventing flipping between close policies.
+
+{\raggedright
+\paragraph{Availability.} The combined scheduler is built as \texttt{scx\_kev}.\\*
+Code: \url{https://github.com/kevdarby/DmSelect}\\*
+Demo video: \url{https://youtu.be/JWQ5Ihbw-PU}
+\par}
+
+\paragraph{Acknowledgments.} The \texttt{cosmos}, \texttt{bpfland}, \texttt{beerland}
+and \texttt{nest} policies are taken from the \texttt{scx} project~\cite{scx:repo} (GPL-2.0),
+and the loader is built on its Rust libraries. Combining the policies into one scheduler,
+\texttt{pair}, the userspace agent, the measurements, and all experiments are the author's
+own work.
+
+%-------------------------------------------------------------------------------
+\bibliographystyle{plain}
+\bibliography{\jobname}
+
+\end{document}

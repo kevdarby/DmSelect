@@ -1,0 +1,2783 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f396092..e87ec68 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6094,6 +6094,21 @@ dependencies = [
+  "toml",
+ ]
+ 
++[[package]]
++name = "scx_kev"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "clap",
++ "ctrlc",
++ "libbpf-rs 0.27.2",
++ "log",
++ "scx_arena",
++ "scx_cargo",
++ "scx_utils",
++ "simplelog",
++]
++
+ [[package]]
+ name = "scx_lavd"
+ version = "1.1.4"
+diff --git a/Cargo.toml b/Cargo.toml
+index f0779ac..350eee0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -22,6 +22,7 @@ members = [
+     "scheds/rust/scx_eevdf",
+     "scheds/rust/scx_forge",
+     "scheds/rust/scx_flash",
++    "scheds/rust/scx_kev",
+     "scheds/rust/scx_lavd",
+     "scheds/rust/scx_layered",
+     "scheds/rust/scx_mitosis",
+diff --git a/scheds/rust/scx_kev/Cargo.toml b/scheds/rust/scx_kev/Cargo.toml
+new file mode 100644
+index 0000000..dfc341f
+--- /dev/null
++++ b/scheds/rust/scx_kev/Cargo.toml
+@@ -0,0 +1,25 @@
++[package]
++name = "scx_kev"
++version = "0.1.0"
++edition = "2024"
++rust-version = "1.91"
++description = "One sched_ext scheduler containing several policies (toy policies plus the upstream scx_cosmos and scx_bpfland BPF code), switched at runtime by a userspace agent."
++license = "GPL-2.0-only"
++
++[dependencies]
++anyhow = "1"
++ctrlc = { version = "3", features = ["termination"] }
++clap = { version = "4", features = ["derive", "env", "unicode", "wrap_help"] }
++libbpf-rs = "=0.27.2"
++log = "0.4"
++scx_arena = { path = "../../../rust/scx_arena/scx_arena", version = "1.1.4" }
++scx_utils = { path = "../../../rust/scx_utils", version = "1.1.4" }
++simplelog = "0.12"
++
++[build-dependencies]
++scx_cargo = { path = "../../../rust/scx_cargo", version = "1.1.4" }
++
++[features]
++# Also build the upstream scx_flash policy. Off: it can starve tasks until the
++# sched_ext watchdog ejects the scheduler, and upstream has removed it.
++flash = []
+diff --git a/scheds/rust/scx_kev/build.rs b/scheds/rust/scx_kev/build.rs
+new file mode 100644
+index 0000000..da11b67
+--- /dev/null
++++ b/scheds/rust/scx_kev/build.rs
+@@ -0,0 +1,93 @@
++// Build one BPF object from scx_kev's dispatcher, the upstream policies
++// (each wrapped by src/bpf/pol_*.bpf.c) and the scx libraries they use.
++use std::{env, fs, path::Path};
++
++const BPFLAND: &str = "../scx_bpfland/src/bpf/main.bpf.c";
++const FLASH: &str = "../scx_flash/src/bpf/main.bpf.c";
++
++// Compile a copy of bpfland's source with two changes; the build fails if upstream
++// changes either place.
++//
++// 1. It reads its task context from p->scx.dsq_vtime, which is cosmos's virtual time
++//    in scx_kev: always take its task storage fallback instead.
++// 2. A queued task is visible to other CPUs while it is still `current` on the CPU it
++//    is leaving. A BPF program running there marks it migration-disabled for a moment,
++//    and if the kernel checks then, without that CPU's lock, it ejects the scheduler
++//    ("cannot move migration disabled"). Leave such a task on its own CPU.
++fn write_bpfland(out_dir: &str) {
++    let changes = [
++        ("\tptr = p->scx.dsq_vtime;", "\tptr = 0;"),
++        (
++            "\tif (!allowed(p, dst) ||\n\t    (is_migration_disabled(p) && scx_bpf_task_cpu(p) != dst)) {",
++            "\tif (!allowed(p, dst) ||\n\t    ((is_migration_disabled(p) || kev_on_cpu(p)) &&\n\t     scx_bpf_task_cpu(p) != dst)) {",
++        ),
++    ];
++    let mut src = fs::read_to_string(BPFLAND).unwrap();
++    for (from, to) in changes {
++        assert_eq!(src.matches(from).count(), 1, "{BPFLAND}: expected one {from:?}");
++        src = src.replace(from, to);
++    }
++    fs::write(Path::new(out_dir).join("kev_bpfland_main.bpf.c"), src).unwrap();
++}
++
++// Compile a copy of flash's source with one change (the build fails if upstream changes
++// the place). flash's init_task reads its cgroup through a pointer the kernel trusts only
++// in non-sleepable programs; scx_kev's init_task is sleepable (bpfland needs that), so look
++// the cgroup up by id instead.
++fn write_flash(out_dir: &str) {
++    let from = "\t\tstruct cgrp_ctx *cgc = try_lookup_cgrp_ctx(args->cgroup);\n\t\ttctx->cgweight = cgc ? cgc->weight : CGROUP_WEIGHT_DFL;";
++    let to = "\t\tstruct cgroup *cgrp;\n\t\tstruct cgrp_ctx *cgc;\n\n\t\tcgrp = bpf_cgroup_from_id(BPF_CORE_READ(args, cgroup, kn, id));\n\t\tcgc = cgrp ? try_lookup_cgrp_ctx(cgrp) : NULL;\n\t\ttctx->cgweight = cgc ? cgc->weight : CGROUP_WEIGHT_DFL;\n\t\tif (cgrp)\n\t\t\tbpf_cgroup_release(cgrp);";
++    let src = fs::read_to_string(FLASH).unwrap();
++    assert_eq!(src.matches(from).count(), 1, "{FLASH}: expected one cgroup lookup in init_task");
++    let intf = fs::canonicalize("../scx_flash/src/bpf/intf.h").unwrap();
++    let src = src.replace("#include \"intf.h\"", &format!("#include \"{}\"", intf.display()));
++    fs::write(Path::new(out_dir).join("kev_flash_main.bpf.c"), src.replace(from, to)).unwrap();
++}
++
++fn main() {
++    let out_dir = env::var("OUT_DIR").unwrap();
++    let bpfland_dir = fs::canonicalize("../scx_bpfland/src/bpf").unwrap();
++    write_bpfland(&out_dir);
++    write_flash(&out_dir);
++
++    let flash = env::var_os("CARGO_FEATURE_FLASH").is_some();
++    let mut builder = scx_cargo::BpfBuilder::new().unwrap();
++    builder
++        .enable_intf("src/bpf/intf.h", "bpf_intf.rs")
++        .enable_skel("src/bpf/main.bpf.c", "bpf")
++        .add_include_path(bpfland_dir.to_str().unwrap())
++        .add_include_path(&out_dir)
++        .add_source("src/bpf/pol_cosmos.bpf.c")
++        .add_source("src/bpf/pol_bpfland.bpf.c")
++        .add_source("src/bpf/pol_beerland.bpf.c")
++        .add_source("src/bpf/pol_nest.bpf.c")
++        // Libraries the policies link against upstream.
++        .add_source("../../../lib/pmu.bpf.c")
++        .add_source("../../../lib/edq.bpf.c")
++        .add_source("../../../lib/common.bpf.c")
++        .add_source("../../../lib/sdt_alloc.bpf.c");
++    if flash {
++        builder
++            .add_cflag("-DKEV_WITH_FLASH")
++            .add_source("src/bpf/pol_flash.bpf.c");
++    }
++    builder.compile_link_gen().unwrap();
++
++    for dep in [
++        "src/bpf/kev_policy.h",
++        "src/bpf/kev_flash_dsq.h",
++        "src/bpf/kev_bpfland.h",
++        "src/bpf/kev_bpfland_post.h",
++        "../scx_cosmos/src/bpf/main.bpf.c",
++        "../scx_flash/src/bpf/main.bpf.c",
++        "../scx_beerland/src/bpf/main.bpf.c",
++        "src/bpf/kev_beerland_dsq.h",
++        "src/bpf/kev_beerland_post.h",
++        "src/bpf/kev_cosmos_post.h",
++        "src/bpf/kev_flash_post.h",
++        "src/bpf/pol_nest.bpf.c",
++        BPFLAND,
++    ] {
++        println!("cargo:rerun-if-changed={dep}");
++    }
++}
+diff --git a/scheds/rust/scx_kev/gen_wrappers.sh b/scheds/rust/scx_kev/gen_wrappers.sh
+new file mode 100755
+index 0000000..5855a4e
+--- /dev/null
++++ b/scheds/rust/scx_kev/gen_wrappers.sh
+@@ -0,0 +1,56 @@
++#!/bin/bash
++# Regenerate src/bpf/pol_{cosmos,flash,bpfland}.bpf.c after upstream changes.
++#
++# Each wrapper #defines every strong global symbol of an upstream scheduler to
++# a "<policy>__" prefixed name, so they can be linked into one BPF object,
++# then includes the upstream main.bpf.c unmodified. Symbols are skipped when
++# they are the policy's own callbacks (already prefixed "<policy>_") or when
++# the name is also an identifier in vmlinux.h (renaming it would also rename a
++# kernel struct field and break CO-RE relocations).
++#
++# Needs a previous `cargo build` of scx_cosmos (for scx's BPF headers).
++set -euo pipefail
++cd "$(dirname "$0")"
++ROOT=$(cd ../../.. && pwd)
++H=$(ls -d "$ROOT"/target/*/build/scx_cosmos/*/out/scx_utils-bpf_h 2>/dev/null | head -1)
++[ -n "$H" ] || { echo "build scx_cosmos first (needs its scx_utils-bpf_h)"; exit 1; }
++VMLINUX="$H/arch/x86/vmlinux.h"
++CLANG_INC=$(clang -print-resource-dir)/include
++CFLAGS=(-g -O2 -Wall -Wno-compare-distinct-pointer-types -D__TARGET_ARCH_x86 -mcpu=v4
++	-mllvm -disable-ldsx -mlittle-endian -idirafter "$CLANG_INC" -idirafter /usr/local/include
++	-idirafter /usr/include/x86_64-linux-gnu -idirafter /usr/include
++	-I"$H/arch/x86" -I"$H" -I"$H/bpf-compat" -D__SCX_TARGET_ARCH_x86 -target bpf)
++TMP=$(mktemp -d)
++trap 'rm -rf "$TMP"' EXIT
++
++for pol in cosmos flash bpfland; do
++	src="../scx_$pol/src/bpf/main.bpf.c"
++	clang "${CFLAGS[@]}" -c "$src" -o "$TMP/$pol.o"
++	llvm-nm --defined-only -g "$TMP/$pol.o" | awk '$2 ~ /^[TDBR]$/ {print $3}' | sort -u |
++		grep -vE "^(${pol}_.*|_license)$" > "$TMP/$pol.syms"
++	out="src/bpf/pol_$pol.bpf.c"
++	{
++		echo "/* SPDX-License-Identifier: GPL-2.0 */"
++		echo "/*"
++		echo " * scx_kev policy wrapper for upstream scx_$pol (unmodified source, included below)."
++		echo " * Generated by gen_wrappers.sh: global symbols are prefixed with \"${pol}__\" so that"
++		echo " * all policies can be linked into the single scx_kev BPF object."
++		echo " */"
++		while read -r sym; do
++			grep -qE "\\b$sym\\b" "$VMLINUX" && continue
++			echo "#define $sym ${pol}__$sym"
++		done < "$TMP/$pol.syms"
++		echo
++		echo '#include "kev_policy.h"'
++		[ "$pol" = flash ] && echo '#include "kev_flash_dsq.h"'
++		if [ "$pol" = bpfland ]; then
++			echo '#include "kev_bpfland.h"'
++			echo '/* The upstream source with one line changed, written by build.rs. */'
++			echo '#include "kev_bpfland_main.bpf.c"'
++			echo '#include "kev_bpfland_post.h"'
++		else
++			echo "#include \"../../../scx_$pol/src/bpf/main.bpf.c\""
++		fi
++	} > "$out"
++	echo "wrote $out ($(grep -c '^#define' "$out") renames)"
++done
+diff --git a/scheds/rust/scx_kev/src/bpf/intf.h b/scheds/rust/scx_kev/src/bpf/intf.h
+new file mode 100644
+index 0000000..e014d41
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/intf.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KEV_INTF_H
++#define __KEV_INTF_H
++
++/* The policies scx_kev can switch between. Kev writes one of these to kev_mode. */
++enum kev_policy {
++	KEV_FIFO	= 0,	/* toy: global FIFO, default slice */
++	KEV_LOCAL	= 1,	/* toy: dispatch straight to an idle CPU */
++	KEV_SHORT	= 2,	/* toy: global FIFO, short slice */
++	KEV_COSMOS	= 3,	/* upstream scx_cosmos */
++	KEV_FLASH	= 4,	/* upstream scx_flash (only with the cargo feature "flash") */
++	KEV_BPFLAND	= 5,	/* upstream scx_bpfland */
++	KEV_BEERLAND	= 6,	/* upstream scx_beerland */
++	KEV_NEST	= 7,	/* scx_nest, adapted (see pol_nest.bpf.c) */
++	KEV_FAIR	= 8,	/* one queue ordered by weighted virtual time, like scx_simple */
++	KEV_SJF		= 9,	/* shortest job first with aging, after the idea of SFS */
++	KEV_PAIR	= 10,	/* local, plus: a thread woken by its ping-pong partner runs next on the partner's CPU */
++	KEV_NR_POLICIES,
++};
++
++#endif /* __KEV_INTF_H */
+diff --git a/scheds/rust/scx_kev/src/bpf/kev_beerland_dsq.h b/scheds/rust/scx_kev/src/bpf/kev_beerland_dsq.h
+new file mode 100644
+index 0000000..b60ab71
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/kev_beerland_dsq.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_beerland numbers its custom DSQs by CPU and scx_cosmos by NUMA node
++ * (0, 1, ...), so inside one scheduler they would collide. This shim moves
++ * every custom DSQ id used by beerland up by KEV_BEER_DSQ_BASE. Built-in DSQs
++ * (SCX_DSQ_LOCAL, SCX_DSQ_GLOBAL, SCX_DSQ_LOCAL_ON | cpu) are left alone.
++ */
++#ifndef __KEV_BEER_DSQ_H
++#define __KEV_BEER_DSQ_H
++
++#define KEV_BEER_DSQ_BASE	(1ULL << 21)
++
++static __always_inline u64 kev_beerland_dsq(u64 id)
++{
++	return (id & SCX_DSQ_FLAG_BUILTIN) ? id : id + KEV_BEER_DSQ_BASE;
++}
++
++/* scx_bpf_dsq_move_to_local() is a compat macro: capture it before redefining. */
++static __always_inline bool kev_beerland_move_to_local(u64 id, u64 enq_flags)
++{
++	return scx_bpf_dsq_move_to_local(id, enq_flags);
++}
++#undef scx_bpf_dsq_move_to_local
++#define scx_bpf_dsq_move_to_local(id, f)	kev_beerland_move_to_local(kev_beerland_dsq(id), f)
++
++/* The rest are functions; a macro may call the function of the same name. */
++#define scx_bpf_create_dsq(id, node)		scx_bpf_create_dsq(kev_beerland_dsq(id), node)
++#define scx_bpf_dsq_nr_queued(id)		scx_bpf_dsq_nr_queued(kev_beerland_dsq(id))
++#define scx_bpf_dsq_insert(p, id, ...)		scx_bpf_dsq_insert(p, kev_beerland_dsq(id), __VA_ARGS__)
++#define scx_bpf_dsq_insert_vtime(p, id, ...)	scx_bpf_dsq_insert_vtime(p, kev_beerland_dsq(id), __VA_ARGS__)
++#define __COMPAT_scx_bpf_dsq_peek(id)		__COMPAT_scx_bpf_dsq_peek(kev_beerland_dsq(id))
++#define bpf_iter_scx_dsq_new(it, id, ...)	bpf_iter_scx_dsq_new(it, kev_beerland_dsq(id), __VA_ARGS__)
++
++#endif /* __KEV_BEER_DSQ_H */
+diff --git a/scheds/rust/scx_kev/src/bpf/kev_beerland_post.h b/scheds/rust/scx_kev/src/bpf/kev_beerland_post.h
+new file mode 100644
+index 0000000..1e056c8
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/kev_beerland_post.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Included after beerland's source: start @p on beerland's own clock when beerland takes it over. */
++int BPF_STRUCT_OPS(beerland_kev_adopt, struct task_struct *p)
++{
++	struct task_ctx *tctx = try_lookup_task_ctx(p);
++
++	if (tctx)
++		tctx->has_sleep_vlag = false;
++	scx_bpf_task_set_dsq_vtime(p, vtime_now);
++	return 0;
++}
++/* Let this CPU run one task still in its beerland queue. */
++__attribute__((noinline)) int beerland_kev_pull(s32 cpu)
++{
++	if (cpu < 0 || cpu >= MAX_CPUS)
++		return 0;
++	return scx_bpf_dsq_move_to_local(cpu, 0);
++}
+diff --git a/scheds/rust/scx_kev/src/bpf/kev_bpfland.h b/scheds/rust/scx_kev/src/bpf/kev_bpfland.h
+new file mode 100644
+index 0000000..afc0908
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/kev_bpfland.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * bpfland caches a pointer to its task context in p->scx.dsq_vtime, which inside
++ * scx_kev is cosmos's virtual time. build.rs compiles a copy of its source that
++ * always uses the task storage upstream falls back to; here the store in
++ * bpfland_enable() is dropped.
++ */
++#ifndef __KEV_BPFLAND_H
++#define __KEV_BPFLAND_H
++#define scx_bpf_task_set_dsq_vtime(p, v)	((void)(v))
++
++/*
++ * The verifier allows 8 nested calls. Upstream's dispatch uses all of them, and
++ * scx_kev calls it one level deeper: let the compiler inline bpfland's helpers.
++ */
++#undef __noinline
++#define __noinline
++
++/*
++ * Whether @p has not been switched out yet, see build.rs. A local flavor of the
++ * type, as the field's type differs between kernel versions.
++ */
++struct task_struct___kev {
++	int on_cpu;
++} __attribute__((preserve_access_index));
++
++static __always_inline bool kev_on_cpu(const struct task_struct *p)
++{
++	const struct task_struct___kev *t = (const void *)p;
++	int on_cpu = 0;
++
++	bpf_core_read(&on_cpu, bpf_core_field_size(t->on_cpu) < sizeof(on_cpu) ?
++		      bpf_core_field_size(t->on_cpu) : sizeof(on_cpu), &t->on_cpu);
++	return on_cpu;
++}
++
++#endif
+diff --git a/scheds/rust/scx_kev/src/bpf/kev_bpfland_post.h b/scheds/rust/scx_kev/src/bpf/kev_bpfland_post.h
+new file mode 100644
+index 0000000..e9b8a48
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/kev_bpfland_post.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Included after bpfland's source: let this CPU run one task from its bpfland
++ * queue, without the choices bpfland_dispatch() makes about the previous task.
++ */
++__attribute__((noinline)) int bpfland_kev_pull(s32 cpu)
++{
++	cpu_ctx_t *here = cpu_ctx(cpu);
++
++	if (!here || !scx_edq_nr_queued(&here->edq))
++		return 0;
++	return move_own(cpu, here->clock);
++}
+diff --git a/scheds/rust/scx_kev/src/bpf/kev_cosmos_post.h b/scheds/rust/scx_kev/src/bpf/kev_cosmos_post.h
+new file mode 100644
+index 0000000..98bba9e
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/kev_cosmos_post.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Included after cosmos's source: start @p on cosmos's own clock when cosmos takes it over. */
++int BPF_STRUCT_OPS(cosmos_kev_adopt, struct task_struct *p)
++{
++	scx_bpf_task_set_dsq_vtime(p, vtime_now);
++	return 0;
++}
+diff --git a/scheds/rust/scx_kev/src/bpf/kev_flash_dsq.h b/scheds/rust/scx_kev/src/bpf/kev_flash_dsq.h
+new file mode 100644
+index 0000000..bdec32b
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/kev_flash_dsq.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_cosmos and scx_flash both number their custom DSQs by NUMA node
++ * (0, 1, ...), so inside one scheduler they would collide. This shim moves
++ * every custom DSQ id used by flash up by KEV_FLASH_DSQ_BASE. Built-in DSQs
++ * (SCX_DSQ_LOCAL, SCX_DSQ_GLOBAL, SCX_DSQ_LOCAL_ON | cpu) are left alone.
++ */
++#ifndef __KEV_FLASH_DSQ_H
++#define __KEV_FLASH_DSQ_H
++
++#define KEV_FLASH_DSQ_BASE	(1ULL << 20)
++
++static __always_inline u64 kev_flash_dsq(u64 id)
++{
++	return (id & SCX_DSQ_FLAG_BUILTIN) ? id : id + KEV_FLASH_DSQ_BASE;
++}
++
++/* scx_bpf_dsq_move_to_local() is a compat macro: capture it before redefining. */
++static __always_inline bool kev_flash_move_to_local(u64 id, u64 enq_flags)
++{
++	return scx_bpf_dsq_move_to_local(id, enq_flags);
++}
++#undef scx_bpf_dsq_move_to_local
++#define scx_bpf_dsq_move_to_local(id, f)	kev_flash_move_to_local(kev_flash_dsq(id), f)
++
++/* The rest are functions; a macro may call the function of the same name. */
++#define scx_bpf_create_dsq(id, node)		scx_bpf_create_dsq(kev_flash_dsq(id), node)
++#define scx_bpf_dsq_nr_queued(id)		scx_bpf_dsq_nr_queued(kev_flash_dsq(id))
++#define scx_bpf_dsq_insert(p, id, ...)		scx_bpf_dsq_insert(p, kev_flash_dsq(id), __VA_ARGS__)
++#define scx_bpf_dsq_insert_vtime(p, id, ...)	scx_bpf_dsq_insert_vtime(p, kev_flash_dsq(id), __VA_ARGS__)
++#define __COMPAT_scx_bpf_dsq_peek(id)		__COMPAT_scx_bpf_dsq_peek(kev_flash_dsq(id))
++#define bpf_iter_scx_dsq_new(it, id, ...)	bpf_iter_scx_dsq_new(it, kev_flash_dsq(id), __VA_ARGS__)
++
++#endif /* __KEV_FLASH_DSQ_H */
+diff --git a/scheds/rust/scx_kev/src/bpf/kev_flash_post.h b/scheds/rust/scx_kev/src/bpf/kev_flash_post.h
+new file mode 100644
+index 0000000..83eed68
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/kev_flash_post.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Included after flash's source: start @p on flash's own clock when flash takes it over. */
++int BPF_STRUCT_OPS(flash_kev_adopt, struct task_struct *p)
++{
++	scx_bpf_task_set_dsq_vtime(p, vtime_now);
++	return 0;
++}
+diff --git a/scheds/rust/scx_kev/src/bpf/kev_policy.h b/scheds/rust/scx_kev/src/bpf/kev_policy.h
+new file mode 100644
+index 0000000..80a6555
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/kev_policy.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Included by each pol_*.bpf.c wrapper before the upstream scheduler source.
++ *
++ * Upstream schedulers declare their callbacks with BPF_STRUCT_OPS(), which
++ * makes each one a separate struct_ops BPF program, and register them with
++ * SCX_OPS_DEFINE(). Inside scx_kev they must instead be ordinary functions that
++ * scx_kev's own callbacks call from a switch statement. So:
++ *
++ *  - BPF_STRUCT_OPS(name, args...) keeps the callback body as an inline
++ *    function and adds a global, non-inlined BPF function `int name__kev(ctx)`
++ *    that runs it. The caller passes its own struct_ops context through, so
++ *    the body reads its arguments exactly as it would have as a program. The
++ *    arg:ctx tag tells the verifier that `ctx` is the program context. Global
++ *    BPF functions must return a scalar, so void callbacks return 0.
++ *  - SCX_OPS_DEFINE() expands to nothing: only scx_kev registers struct_ops.
++ */
++#ifndef __KEV_POLICY_H
++#define __KEV_POLICY_H
++
++#include <scx/common.bpf.h>
++
++/*
++ * scx/percpu.bpf.h declares a ksym of this type for helpers that nothing here
++ * uses. vmlinux.h only has a forward declaration, which libbpf's linker cannot
++ * size when linking several policies.
++ */
++struct psi_group_cpu { int kev_unused; };
++
++#define __kev_arg_ctx __attribute__((btf_decl_tag("arg:ctx")))
++
++/* Evaluate a callback body; yield its value, or 0 when it returns void. */
++#define __KEV_IS_VOID(call)	__builtin_types_compatible_p(typeof(call), void)
++#define __KEV_RET(call)								\
++	__builtin_choose_expr(__KEV_IS_VOID(call), ({ call; 0; }),		\
++			      (int)__builtin_choose_expr(__KEV_IS_VOID(call), 0, call))
++
++/*
++ * libbpf's BPF_PROG(), reshaped. The return type written before the macro
++ * applies to the first declaration, `name`, which is never defined: it only
++ * gives the body ____name its return type.
++ */
++#define KEV_POLICY_FN(name, args...)						\
++name(unsigned long long *ctx);							\
++static __always_inline typeof(name(0))						\
++____##name(unsigned long long *ctx, ##args);					\
++__attribute__((noinline)) int							\
++name##__kev(unsigned long long *ctx __kev_arg_ctx)				\
++{										\
++	_Pragma("GCC diagnostic push")						\
++	_Pragma("GCC diagnostic ignored \"-Wint-conversion\"")			\
++	return __KEV_RET(____##name(___bpf_ctx_cast(args)));			\
++	_Pragma("GCC diagnostic pop")						\
++}										\
++static __always_inline typeof(name(0))						\
++____##name(unsigned long long *ctx, ##args)
++
++#undef BPF_STRUCT_OPS
++#undef BPF_STRUCT_OPS_SLEEPABLE
++#undef SCX_OPS_DEFINE
++#define BPF_STRUCT_OPS(name, args...)		KEV_POLICY_FN(name, ##args)
++#define BPF_STRUCT_OPS_SLEEPABLE(name, args...)	KEV_POLICY_FN(name, ##args)
++#define SCX_OPS_DEFINE(__name, ...)
++
++#endif /* __KEV_POLICY_H */
+diff --git a/scheds/rust/scx_kev/src/bpf/main.bpf.c b/scheds/rust/scx_kev/src/bpf/main.bpf.c
+new file mode 100644
+index 0000000..0490f13
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/main.bpf.c
+@@ -0,0 +1,893 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_kev: one sched_ext scheduler that contains several policies and lets a
++ * userspace agent (Kev) choose which one makes scheduling decisions.
++ *
++ * Policies 0-2 are small toy policies defined here. The others are the
++ * upstream scx_cosmos, scx_bpfland and (cargo feature "flash", off by default)
++ * scx_flash BPF schedulers, linked into this object (see pol_*.bpf.c), so each
++ * of their callbacks is an ordinary function such as cosmos_enqueue__kev().
++ *
++ * Routing rules:
++ *  - Decision callbacks (select_cpu, enqueue, runnable) go to the policy in
++ *    kev_mode, which then becomes the task's *owner*.
++ *  - Per-task callbacks while the task is queued or running (running,
++ *    stopping, tick) go to the task's owner, so each policy sees a consistent
++ *    enqueue -> running -> stopping sequence and policies never fight over
++ *    p->scx.dsq_vtime or p->scx.slice.
++ *  - Lifecycle callbacks (init, init_task, exit_task, cgroup_*, exit)
++ *    go to every policy, so each one always has state for every task and can
++ *    take over at any time.
++ *  - bpfland keeps runnable tasks in queues of its own and accounts the load
++ *    of each CPU, so it sees every runnable, quiescent, dequeue and set_weight,
++ *    whichever policy is active: the pairs then always balance.
++ *  - dispatch: after a switch, each CPU first lets the previous policies
++ *    dispatch whatever they still have queued, then hands over to the new one.
++ */
++#include <scx/common.bpf.h>
++#include "intf.h"
++
++char _license[] SEC("license") = "GPL";
++
++UEI_DEFINE(uei);
++
++/* ---- Policy callbacks linked in from pol_*.bpf.c (see kev_policy.h) ---- */
++#define KEV_DECL_POLICY(pol)							\
++	int pol##_select_cpu__kev(unsigned long long *ctx);			\
++	int pol##_enqueue__kev(unsigned long long *ctx);			\
++	int pol##_dispatch__kev(unsigned long long *ctx);			\
++	int pol##_runnable__kev(unsigned long long *ctx);			\
++	int pol##_running__kev(unsigned long long *ctx);			\
++	int pol##_stopping__kev(unsigned long long *ctx);			\
++	int pol##_enable__kev(unsigned long long *ctx);				\
++	int pol##_init_task__kev(unsigned long long *ctx);			\
++	int pol##_init__kev(unsigned long long *ctx);				\
++	int pol##_exit__kev(unsigned long long *ctx);
++KEV_DECL_POLICY(cosmos)
++KEV_DECL_POLICY(bpfland)
++int beerland_select_cpu__kev(unsigned long long *ctx);
++int beerland_enqueue__kev(unsigned long long *ctx);
++int beerland_dispatch__kev(unsigned long long *ctx);
++int beerland_running__kev(unsigned long long *ctx);
++int beerland_stopping__kev(unsigned long long *ctx);
++int beerland_quiescent__kev(unsigned long long *ctx);
++int beerland_enable__kev(unsigned long long *ctx);
++int beerland_disable__kev(unsigned long long *ctx);
++int beerland_init_task__kev(unsigned long long *ctx);
++int beerland_init__kev(unsigned long long *ctx);
++int beerland_exit__kev(unsigned long long *ctx);
++int beerland_kev_adopt__kev(unsigned long long *ctx);
++int beerland_kev_pull(s32 cpu);
++int nest_select_cpu__kev(unsigned long long *ctx);
++int nest_enqueue__kev(unsigned long long *ctx);
++int nest_dispatch__kev(unsigned long long *ctx);
++int nest_running__kev(unsigned long long *ctx);
++int nest_stopping__kev(unsigned long long *ctx);
++int nest_enable__kev(unsigned long long *ctx);
++int nest_init_task__kev(unsigned long long *ctx);
++int nest_init__kev(unsigned long long *ctx);
++int nest_exit__kev(unsigned long long *ctx);
++int nest_kev_adopt__kev(unsigned long long *ctx);
++int nest_kev_pull(void);
++int cosmos_kev_adopt__kev(unsigned long long *ctx);
++int bpfland_tick__kev(unsigned long long *ctx);
++int bpfland_dequeue__kev(unsigned long long *ctx);
++int bpfland_quiescent__kev(unsigned long long *ctx);
++int bpfland_set_weight__kev(unsigned long long *ctx);
++int bpfland_exit_task__kev(unsigned long long *ctx);
++int bpfland_kev_pull(s32 cpu);
++int cosmos_tick__kev(unsigned long long *ctx);
++int cosmos_exit_task__kev(unsigned long long *ctx);
++#ifdef KEV_WITH_FLASH
++KEV_DECL_POLICY(flash)
++int flash_kev_adopt__kev(unsigned long long *ctx);
++int flash_cgroup_init__kev(unsigned long long *ctx);
++int flash_cgroup_set_weight__kev(unsigned long long *ctx);
++int flash_cgroup_move__kev(unsigned long long *ctx);
++#endif
++
++/* ---- State shared with userspace -------------------------------------- */
++/* Written by userspace (the loader, on Kev's command) while the scheduler runs. */
++volatile u32 kev_mode = KEV_FIFO;
++
++/* Emit a debug line every N scheduling decisions (0 = only init/exit/switch messages). */
++const volatile u64 print_every = 0;
++
++u64 nr_enqueued[KEV_NR_POLICIES];	/* enqueues decided by each policy */
++u64 nr_drained;				/* tasks handed off by an old policy after a switch */
++u64 nr_switches;			/* mode changes noticed by the BPF side */
++u64 nr_decisions;			/* select_cpu + enqueue calls, for --print-every */
++u64 nr_handoffs;			/* pair: wake-ups run on the waker's CPU */
++
++/* Queue of the toy policies; far above the ids cosmos, bpfland and flash use. */
++#define KEV_TOY_DSQ	(1ULL << 40)
++#define KEV_FAIR_DSQ	((1ULL << 40) + 1)
++#define KEV_SJF_DSQ	((1ULL << 40) + 2)
++#define KEV_POLL_SWITCH	(1000ULL * 1000 * 1000)	/* after a switch, check old queues on every dispatch */
++#define KEV_POLL_EVERY	(1000ULL * 1000)	/* later, this often: a straggler cannot get stranded */
++#define KEV_SJF_SLICE	(5ULL * 1000 * 1000)
++#define KEV_SJF_CAP	(100ULL * 1000 * 1000)	/* longest burst that delays a task: bounds the wait */
++#define KEV_SJF_SHORT	(1ULL * 1000 * 1000)	/* bursts that may interrupt a longer one */
++#define KEV_PAIR_STREAK	8			/* wake-ups in a row by the same thread, both ways, make a pair */
++#define KEV_PAIR_GAP	(250ULL * 1000 * 1000)	/* a longer pause between wake-ups breaks the streak; long, as a
++						   wake-up may wait behind a 20 ms slice before a pair forms */
++#define KEV_PAIR_MIN	(50ULL * 1000)		/* below this much slice left, the pair queues like anyone */
++#define KEV_SLEPT_NS	(20ULL * 1000)		/* "slept right after waking another thread" */
++
++/* Policies that keep queues of their own and must drain them after a switch. */
++#ifdef KEV_WITH_FLASH
++#define KEV_QUEUEING_POLICIES	((1U << KEV_COSMOS) | (1U << KEV_FLASH))
++#else
++#define KEV_QUEUEING_POLICIES	(1U << KEV_COSMOS)
++#endif
++
++struct kev_task {
++	u32 owner;
++	u64 run_at;	/* fair, sjf: when the current run began */
++	u64 burst;	/* sjf: CPU time since the last sleep */
++	u64 est;	/* sjf: average CPU time between sleeps */
++	u32 partner;	/* pid of the thread that woke this one last */
++	u32 streak;	/* wake-ups in a row by that thread (pair) */
++	u64 woke_at;	/* when it last woke this one */
++	/* Wake-up counters for the agent, kept whatever the policy (see kev_track_wake). */
++	u64 n_woken;	/* times another thread woke this one */
++	u64 n_same;	/* ... the same thread as the time before */
++	u64 n_back;	/* ... a thread this one had woken last (they take turns) */
++	u64 n_woke;	/* times this one woke another thread */
++	u64 n_slept;	/* times it went to sleep within KEV_SLEPT_NS after waking one */
++	u64 gave_at;	/* when it last woke another thread; 0 once it has slept */
++};
++
++struct {
++	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
++	__uint(map_flags, BPF_F_NO_PREALLOC);
++	__type(key, int);
++	__type(value, struct kev_task);
++} kev_task_stor SEC(".maps");
++
++struct kev_cpu {
++	u32 seen_mode;
++	u32 pending;	/* policies that may still hold queued tasks for this CPU */
++	u64 switched_at;	/* when this CPU noticed the last switch */
++	u64 polled_at;	/* when it last looked into the other policies' queues */
++};
++
++struct {
++	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
++	__uint(max_entries, 1);
++	__type(key, u32);
++	__type(value, struct kev_cpu);
++} kev_cpu_stor SEC(".maps");
++
++/* sjf: the task each CPU runs, so a short one can tell whether to interrupt it. */
++struct kev_cur {
++	u64 est;
++	u64 run_at;
++};
++struct {
++	__uint(type, BPF_MAP_TYPE_ARRAY);
++	__uint(max_entries, 1024);
++	__type(key, u32);
++	__type(value, struct kev_cur);
++} kev_cur_stor SEC(".maps");
++
++static u64 fair_vnow;
++
++static u32 last_mode_printed = KEV_FIFO;
++
++/* Policy names for the debug messages, indexed by enum kev_policy. */
++static const char kev_names[KEV_NR_POLICIES][10] = {
++	"fifo", "local", "short", "cosmos", "flash", "bpfland", "beerland", "nest", "fair", "sjf", "pair",
++};
++
++static __always_inline const char *kev_name(u32 pol)
++{
++	return pol < KEV_NR_POLICIES ? kev_names[pol] : "?";
++}
++
++/*
++ * Debug output at the switch: note a policy change, and every print_every-th
++ * scheduling decision (select_cpu or enqueue) say which policy made it.
++ */
++static __always_inline void kev_debug(const char *cb, struct task_struct *p, u32 pol)
++{
++	u64 n;
++
++	if (pol != last_mode_printed) {
++		bpf_printk("scx_kev: mode switch %s -> %s",
++			   kev_name(last_mode_printed), kev_name(pol));
++		last_mode_printed = pol;
++	}
++	if (!print_every)
++		return;
++	n = __sync_fetch_and_add(&nr_decisions, 1) + 1;
++	if (n % print_every == 0)
++		bpf_printk("scx_kev: %s pid=%d comm=%s -> %s", cb, p->pid, p->comm, kev_name(pol));
++}
++
++static __always_inline u32 cur_mode(void)
++{
++	u32 m = kev_mode;
++	return m < KEV_NR_POLICIES ? m : KEV_FIFO;
++}
++
++static __always_inline u32 owner_of(struct task_struct *p)
++{
++	struct kev_task *t = bpf_task_storage_get(&kev_task_stor, p, 0, 0);
++	return t ? t->owner : cur_mode();
++}
++
++/* The toy policies share one queue; pair is local plus the handoff. */
++static __always_inline bool is_toy(u32 pol)
++{
++	return pol <= KEV_SHORT || pol == KEV_PAIR;
++}
++
++/*
++ * cosmos, flash, beerland, nest and fair all keep their virtual time in
++ * p->scx.dsq_vtime but each on a clock of its own. When a task changes hands,
++ * start it on the new policy's clock: otherwise it could look far in the future
++ * there and wait until the watchdog ejects us. @ctx: the callback's, with @p first.
++ */
++static __always_inline void set_owner(struct task_struct *p, u32 pol, unsigned long long *ctx)
++{
++	struct kev_task *t = bpf_task_storage_get(&kev_task_stor, p, 0, 0);
++
++	if (!t || t->owner == pol)
++		return;
++	t->owner = pol;
++	t->burst = 0;
++	switch (pol) {
++	case KEV_COSMOS:	cosmos_kev_adopt__kev(ctx); break;
++#ifdef KEV_WITH_FLASH
++	case KEV_FLASH:		flash_kev_adopt__kev(ctx); break;
++#endif
++	case KEV_BEERLAND:	beerland_kev_adopt__kev(ctx); break;
++	case KEV_NEST:		nest_kev_adopt__kev(ctx); break;
++	case KEV_FAIR:		scx_bpf_task_set_dsq_vtime(p, fair_vnow); break;
++	default:		break;
++	}
++}
++
++/*
++ * A task that can only run here must not wait in a queue all CPUs share:
++ * scx_bpf_select_cpu_dfl() reports "idle" for a synchronous wake-up too, so two tasks
++ * that keep waking each other can fill a CPU's own queue forever. ops.dispatch, which
++ * serves the shared one, then never runs on that CPU and ksoftirqd starves until the
++ * watchdog ejects us. Kernel threads always go straight to the CPU's own queue; other
++ * pinned tasks only when they wake, or two that never sleep would starve everyone else.
++ */
++static __always_inline bool pinned_bypass(struct task_struct *p, u64 enq_flags, u64 slice)
++{
++	if (p->nr_cpus_allowed != 1 ||
++	    !((p->flags & PF_KTHREAD) || (enq_flags & SCX_ENQ_WAKEUP)))
++		return false;
++	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, enq_flags);
++	return true;
++}
++
++/* ---- Toy policies ----------------------------------------------------- */
++static __always_inline s32 toy_select_cpu(u32 pol, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
++{
++	bool is_idle = false;
++	s32 cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
++
++	if (pol == KEV_LOCAL && is_idle)
++		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, 0);
++	return cpu;
++}
++
++static __always_inline void toy_enqueue(u32 pol, struct task_struct *p, u64 enq_flags)
++{
++	u64 slice = pol == KEV_SHORT ? SCX_SLICE_DFL / 4 : SCX_SLICE_DFL;
++
++	/*
++	 * The last runnable task of a CPU (SCX_OPS_ENQ_LAST): nobody would wake the
++	 * CPU to fetch it from a shared queue. Normally kev_dispatch() renews its slice
++	 * before it gets here.
++	 */
++	if (enq_flags & SCX_ENQ_LAST) {
++		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, enq_flags);
++		return;
++	}
++
++	/*
++	 * Not SCX_DSQ_GLOBAL: the kernel serves that one before it calls
++	 * ops.dispatch, so after a switch here the tasks the previous policy
++	 * still had queued could wait until the watchdog ejects us.
++	 */
++	scx_bpf_dsq_insert(p, KEV_TOY_DSQ, slice, enq_flags);
++}
++
++/*
++ * ---- pair: local, plus a handoff between ping-pong partners -----------
++ * Thread A wakes B, then sleeps until B answers. If B and A have each woken the
++ * other KEV_PAIR_STREAK times in a row (no pause over KEV_PAIR_GAP), B goes on A's
++ * CPU, first in its own queue, and gets what is left of A's slice: B runs as soon as
++ * A sleeps, with no migration and no idle CPU to wake. The pair passes one slice back
++ * and forth, so it holds a CPU at most one slice before it queues like anyone else:
++ * two threads that keep waking each other cannot shut out the rest of that CPU.
++ * Wake-ups from interrupts are charged to whatever thread was running; the
++ * both-ways condition keeps those from forming pairs.
++ */
++/*
++ * Who woke whom, for every policy: runs in select_cpu, which the kernel calls on the
++ * waker's CPU in the waker's context, so the current task is the waker (or, for a
++ * wake-up from an interrupt, whatever thread it interrupted: the both-ways checks keep
++ * those from looking like partners). Threads allowed on one CPU only skip select_cpu
++ * and are not counted. The counters are read by the kev_wakes iterator below.
++ */
++static __always_inline void kev_track_wake(struct task_struct *p)
++{
++	struct task_struct *w = bpf_get_current_task_btf();
++	struct kev_task *t, *wt;
++	u64 now;
++
++	if (!w->pid || w->pid == p->pid)
++		return;
++	t = bpf_task_storage_get(&kev_task_stor, p, 0, 0);
++	if (!t)
++		return;
++	now = bpf_ktime_get_ns();
++	t->n_woken++;
++	if (t->partner == w->pid && now - t->woke_at < KEV_PAIR_GAP) {
++		t->n_same++;
++		if (t->streak < KEV_PAIR_STREAK)
++			t->streak++;
++	} else {
++		t->partner = w->pid;
++		t->streak = 1;
++	}
++	t->woke_at = now;
++	wt = bpf_task_storage_get(&kev_task_stor, w, 0, 0);
++	if (wt) {
++		if (wt->partner == p->pid)
++			t->n_back++;
++		wt->n_woke++;
++		wt->gave_at = now;
++	}
++}
++
++/* In ops.stopping: a thread that goes to sleep soon after it woke another one. */
++static __always_inline void kev_track_sleep(struct task_struct *p, bool runnable)
++{
++	struct kev_task *t;
++
++	if (runnable || !(t = bpf_task_storage_get(&kev_task_stor, p, 0, 0)) || !t->gave_at)
++		return;
++	if (bpf_ktime_get_ns() - t->gave_at < KEV_SLEPT_NS)
++		t->n_slept++;
++	t->gave_at = 0;
++}
++
++static __always_inline s32 pair_select_cpu(struct task_struct *p, s32 prev_cpu, u64 wake_flags)
++{
++	struct task_struct *w = bpf_get_current_task_btf();
++	struct kev_task *t = bpf_task_storage_get(&kev_task_stor, p, 0, 0), *wt;
++	s32 cpu = bpf_get_smp_processor_id();
++	u64 now = bpf_ktime_get_ns(), left;
++
++	/* kev_track_wake() has just counted this wake-up */
++	if (t && w->pid && w->pid != p->pid && t->partner == w->pid) {
++		wt = bpf_task_storage_get(&kev_task_stor, w, 0, 0);
++		left = w->scx.slice;
++		if (t->streak >= KEV_PAIR_STREAK && wt && wt->partner == p->pid &&
++		    wt->streak >= KEV_PAIR_STREAK && now - wt->woke_at < KEV_PAIR_GAP &&
++		    left >= KEV_PAIR_MIN && left <= SCX_SLICE_DFL &&
++		    bpf_cpumask_test_cpu(cpu, p->cpus_ptr)) {
++			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, left, 0);
++			__sync_fetch_and_add(&nr_handoffs, 1);
++			return cpu;
++		}
++	}
++	return toy_select_cpu(KEV_LOCAL, p, prev_cpu, wake_flags);
++}
++
++/* ---- fair: one queue ordered by weighted virtual time (as scx_simple) -- */
++static __always_inline s32 idle_or_prev(struct task_struct *p, s32 prev_cpu, u64 wake_flags, u64 slice)
++{
++	bool is_idle = false;
++	s32 cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
++
++	if (is_idle)
++		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, 0);
++	return cpu;
++}
++
++static __always_inline void fair_enqueue(struct task_struct *p, u64 enq_flags)
++{
++	u64 vtime = p->scx.dsq_vtime;
++
++	if (enq_flags & SCX_ENQ_LAST) {
++		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, enq_flags);
++		return;
++	}
++	if (time_before(vtime, fair_vnow - SCX_SLICE_DFL))	/* a sleeper may save up one slice */
++		vtime = fair_vnow - SCX_SLICE_DFL;
++	scx_bpf_dsq_insert_vtime(p, KEV_FAIR_DSQ, SCX_SLICE_DFL, vtime, enq_flags);
++}
++
++/* ---- sjf: shortest job first with aging (after the idea of SFS) -------- */
++static __always_inline u64 sjf_len(struct kev_task *t)
++{
++	return t->est > t->burst ? t->est : t->burst;
++}
++
++static __always_inline void sjf_enqueue(struct task_struct *p, u64 enq_flags)
++{
++	struct kev_task *t = bpf_task_storage_get(&kev_task_stor, p, 0, 0);
++	u64 now = bpf_ktime_get_ns(), len = t ? sjf_len(t) : 0;
++	u32 cpu = scx_bpf_task_cpu(p);
++	struct kev_cur *cur;
++
++	if (enq_flags & SCX_ENQ_LAST) {
++		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, KEV_SJF_SLICE, enq_flags);
++		return;
++	}
++	/* A waking short task interrupts a much longer one, which has run at least 1 ms. */
++	if ((enq_flags & SCX_ENQ_WAKEUP) && len < KEV_SJF_SHORT && bpf_cpumask_test_cpu(cpu, p->cpus_ptr)) {
++		cur = bpf_map_lookup_elem(&kev_cur_stor, &cpu);
++		if (cur && cur->est > 4 * len && now - cur->run_at > 1000000) {
++			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, KEV_SJF_SLICE, enq_flags | SCX_ENQ_PREEMPT);
++			return;
++		}
++	}
++	/* Queue by now + length: long tasks wait longer, but no more than KEV_SJF_CAP extra. */
++	if (len > KEV_SJF_CAP)
++		len = KEV_SJF_CAP;
++	scx_bpf_dsq_insert_vtime(p, KEV_SJF_DSQ, KEV_SJF_SLICE, now + len, enq_flags);
++}
++
++static __always_inline void kev_native_running(struct task_struct *p, u32 pol)
++{
++	struct kev_task *t = bpf_task_storage_get(&kev_task_stor, p, 0, 0);
++	u64 now = bpf_ktime_get_ns();
++
++	if (!t)
++		return;
++	t->run_at = now;
++	if (pol == KEV_FAIR) {
++		if (time_before(fair_vnow, p->scx.dsq_vtime))
++			fair_vnow = p->scx.dsq_vtime;
++	} else {
++		u32 cpu = scx_bpf_task_cpu(p);
++		struct kev_cur *cur = bpf_map_lookup_elem(&kev_cur_stor, &cpu);
++
++		if (cur) {
++			cur->est = sjf_len(t);
++			cur->run_at = now;
++		}
++	}
++}
++
++static __always_inline void kev_native_stopping(struct task_struct *p, u32 pol, bool runnable)
++{
++	struct kev_task *t = bpf_task_storage_get(&kev_task_stor, p, 0, 0);
++	u64 used;
++
++	if (!t || !t->run_at)
++		return;
++	used = bpf_ktime_get_ns() - t->run_at;
++	t->run_at = 0;
++	if (pol == KEV_FAIR) {
++		scx_bpf_task_set_dsq_vtime(p, p->scx.dsq_vtime + scale_by_task_weight_inverse(p, used));
++		return;
++	}
++	t->burst += used;
++	if (!runnable) {
++		t->est = t->est ? (3 * t->est + t->burst) / 4 : t->burst;
++		t->burst = 0;
++	}
++}
++
++/* ---- The switch ------------------------------------------------------- */
++static __always_inline void pol_dispatch(u32 pol, unsigned long long *ctx)
++{
++	switch (pol) {
++	case KEV_COSMOS:	cosmos_dispatch__kev(ctx); break;
++#ifdef KEV_WITH_FLASH
++	case KEV_FLASH:		flash_dispatch__kev(ctx); break;
++#endif
++	case KEV_BPFLAND:	bpfland_dispatch__kev(ctx); break;
++	case KEV_BEERLAND:	beerland_dispatch__kev(ctx); break;
++	case KEV_NEST:		nest_dispatch__kev(ctx); break;
++	case KEV_FAIR:		scx_bpf_dsq_move_to_local(KEV_FAIR_DSQ, 0); break;
++	case KEV_SJF:		scx_bpf_dsq_move_to_local(KEV_SJF_DSQ, 0); break;
++	default:		scx_bpf_dsq_move_to_local(KEV_TOY_DSQ, 0); break;
++	}
++}
++
++s32 BPF_STRUCT_OPS(kev_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
++{
++	u32 pol = cur_mode();
++
++	kev_track_wake(p);
++	set_owner(p, pol, ctx);
++	kev_debug("select_cpu", p, pol);
++	switch (pol) {
++	case KEV_COSMOS:	return cosmos_select_cpu__kev(ctx);
++#ifdef KEV_WITH_FLASH
++	case KEV_FLASH:		return flash_select_cpu__kev(ctx);
++#endif
++	case KEV_BPFLAND:	return bpfland_select_cpu__kev(ctx);
++	case KEV_BEERLAND:	return beerland_select_cpu__kev(ctx);
++	case KEV_NEST:		return nest_select_cpu__kev(ctx);
++	case KEV_FAIR:		return idle_or_prev(p, prev_cpu, wake_flags, SCX_SLICE_DFL);
++	case KEV_SJF:		return idle_or_prev(p, prev_cpu, wake_flags, KEV_SJF_SLICE);
++	case KEV_PAIR:		return pair_select_cpu(p, prev_cpu, wake_flags);
++	default:		return toy_select_cpu(pol, p, prev_cpu, wake_flags);
++	}
++}
++
++void BPF_STRUCT_OPS(kev_enqueue, struct task_struct *p, u64 enq_flags)
++{
++	u32 pol = cur_mode();
++
++	set_owner(p, pol, ctx);
++	if (pol < KEV_NR_POLICIES)
++		__sync_fetch_and_add(&nr_enqueued[pol], 1);
++
++	kev_debug("enqueue", p, pol);
++
++	if ((pol == KEV_LOCAL || pol == KEV_PAIR || pol == KEV_FAIR || pol == KEV_SJF) &&
++	    pinned_bypass(p, enq_flags, pol == KEV_SJF ? KEV_SJF_SLICE : SCX_SLICE_DFL))
++		return;
++
++	switch (pol) {
++	case KEV_COSMOS:	cosmos_enqueue__kev(ctx); break;
++#ifdef KEV_WITH_FLASH
++	case KEV_FLASH:		flash_enqueue__kev(ctx); break;
++#endif
++	case KEV_BPFLAND:
++		/*
++		 * bpfland finds its queued tasks by pid and would lose an exiting
++		 * one, which cosmos and flash want to see (SCX_OPS_ENQ_EXITING).
++		 */
++		if (p->flags & PF_EXITING)
++			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, enq_flags);
++		else
++			bpfland_enqueue__kev(ctx);
++		break;
++	case KEV_BEERLAND:	beerland_enqueue__kev(ctx); break;
++	case KEV_NEST:		nest_enqueue__kev(ctx); break;
++	case KEV_FAIR:		fair_enqueue(p, enq_flags); break;
++	case KEV_SJF:		sjf_enqueue(p, enq_flags); break;
++	default:		toy_enqueue(pol, p, enq_flags); break;
++	}
++}
++
++void BPF_STRUCT_OPS(kev_dispatch, s32 cpu, struct task_struct *prev)
++{
++	u32 key = 0, mode = cur_mode();
++	struct kev_cpu *c = bpf_map_lookup_elem(&kev_cpu_stor, &key);
++	s32 before;
++	u64 now = scx_bpf_now();
++
++	if (!c)
++		return;
++	if (c->seen_mode != mode) {
++		c->pending |= KEV_QUEUEING_POLICIES & ~(1U << mode);
++		c->seen_mode = mode;
++		c->switched_at = now;
++		if (cpu == 0)
++			__sync_fetch_and_add(&nr_switches, 1);
++	}
++
++	/* Let the previous policies hand over what they still have queued here. */
++	if (c->pending & (1U << KEV_COSMOS)) {
++		before = scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL);
++		cosmos_dispatch__kev(ctx);
++		if (scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) > before) {
++			__sync_fetch_and_add(&nr_drained, 1);
++			return;
++		}
++		c->pending &= ~(1U << KEV_COSMOS);
++	}
++#ifdef KEV_WITH_FLASH
++	if (c->pending & (1U << KEV_FLASH)) {
++		before = scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL);
++		flash_dispatch__kev(ctx);
++		if (scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) > before) {
++			__sync_fetch_and_add(&nr_drained, 1);
++			return;
++		}
++		c->pending &= ~(1U << KEV_FLASH);
++	}
++#endif
++
++	/*
++	 * Queues of the policies that are not active. Looking into all of them on every
++	 * dispatch cost a policy that switches millions of times a second up to 30%, so
++	 * after the first second look only once per millisecond.
++	 */
++	if (now - c->switched_at < KEV_POLL_SWITCH || now - c->polled_at > KEV_POLL_EVERY) {
++		c->polled_at = now;
++		if ((!is_toy(mode) && scx_bpf_dsq_move_to_local(KEV_TOY_DSQ, 0)) ||
++		    (mode != KEV_FAIR && scx_bpf_dsq_move_to_local(KEV_FAIR_DSQ, 0)) ||
++		    (mode != KEV_SJF && scx_bpf_dsq_move_to_local(KEV_SJF_DSQ, 0)) ||
++		    (mode != KEV_NEST && nest_kev_pull()) ||
++		    (mode != KEV_BEERLAND && beerland_kev_pull(cpu)) ||
++		    (mode != KEV_BPFLAND && bpfland_kev_pull(cpu))) {
++			c->polled_at = 0;	/* there may be more */
++			__sync_fetch_and_add(&nr_drained, 1);
++			return;
++		}
++	}
++
++	/*
++	 * bpfland is active but @prev belongs to another policy, whose running time
++	 * bpfland did not see start: take the next task without its accounting.
++	 */
++	if (mode == KEV_BPFLAND && prev && owner_of(prev) != KEV_BPFLAND) {
++		bpfland_kev_pull(cpu);
++		return;
++	}
++
++	before = scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL);
++	pol_dispatch(mode, ctx);
++
++	/*
++	 * Our own policies: with nothing else to run, the previous task keeps the
++	 * CPU. Only renewing its slice here does that; leaving it to ops.enqueue()
++	 * (SCX_ENQ_LAST) lets the CPU go idle first.
++	 */
++	if ((is_toy(mode) || mode == KEV_FAIR || mode == KEV_SJF) && prev &&
++	    (prev->scx.flags & SCX_TASK_QUEUED) && scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) <= before)
++		scx_bpf_task_set_slice(prev, mode == KEV_SJF || mode == KEV_SHORT ? KEV_SJF_SLICE : SCX_SLICE_DFL);
++}
++
++void BPF_STRUCT_OPS(kev_runnable, struct task_struct *p, u64 enq_flags)
++{
++	u32 pol = cur_mode();
++
++	set_owner(p, pol, ctx);
++	bpfland_runnable__kev(ctx);
++	switch (pol) {
++	case KEV_COSMOS:	cosmos_runnable__kev(ctx); break;
++#ifdef KEV_WITH_FLASH
++	case KEV_FLASH:		flash_runnable__kev(ctx); break;
++#endif
++	default:		break;
++	}
++}
++
++void BPF_STRUCT_OPS(kev_running, struct task_struct *p)
++{
++	switch (owner_of(p)) {
++	case KEV_COSMOS:	cosmos_running__kev(ctx); break;
++#ifdef KEV_WITH_FLASH
++	case KEV_FLASH:		flash_running__kev(ctx); break;
++#endif
++	case KEV_BPFLAND:	bpfland_running__kev(ctx); break;
++	case KEV_BEERLAND:	beerland_running__kev(ctx); break;
++	case KEV_NEST:		nest_running__kev(ctx); break;
++	case KEV_FAIR:
++	case KEV_SJF:		kev_native_running(p, owner_of(p)); break;
++	default:		break;
++	}
++}
++
++void BPF_STRUCT_OPS(kev_stopping, struct task_struct *p, bool runnable)
++{
++	kev_track_sleep(p, runnable);
++	switch (owner_of(p)) {
++	case KEV_COSMOS:	cosmos_stopping__kev(ctx); break;
++#ifdef KEV_WITH_FLASH
++	case KEV_FLASH:		flash_stopping__kev(ctx); break;
++#endif
++	case KEV_BPFLAND:	bpfland_stopping__kev(ctx); break;
++	case KEV_BEERLAND:	beerland_stopping__kev(ctx); break;
++	case KEV_NEST:		nest_stopping__kev(ctx); break;
++	case KEV_FAIR:
++	case KEV_SJF:		kev_native_stopping(p, owner_of(p), runnable); break;
++	default:		break;
++	}
++}
++
++void BPF_STRUCT_OPS(kev_tick, struct task_struct *p)
++{
++	switch (owner_of(p)) {
++	case KEV_COSMOS:	cosmos_tick__kev(ctx); break;
++	case KEV_BPFLAND:	bpfland_tick__kev(ctx); break;
++	default:		break;
++	}
++}
++
++void BPF_STRUCT_OPS(kev_dequeue, struct task_struct *p, u64 deq_flags)
++{
++	bpfland_dequeue__kev(ctx);
++}
++
++void BPF_STRUCT_OPS(kev_quiescent, struct task_struct *p, u64 deq_flags)
++{
++	bpfland_quiescent__kev(ctx);
++	if (owner_of(p) == KEV_BEERLAND)
++		beerland_quiescent__kev(ctx);
++}
++
++void BPF_STRUCT_OPS(kev_set_weight, struct task_struct *p, u32 weight)
++{
++	bpfland_set_weight__kev(ctx);
++}
++
++/*
++ * Unlike the other lifecycle callbacks this goes to one of cosmos and flash
++ * only: both just set p->scx.dsq_vtime to their own clock, so calling both
++ * would start every new task on the clock of whichever ran last, even while it
++ * is idle and its clock is stale. bpfland's does not touch dsq_vtime here (see
++ * kev_bpfland.h) and resets its own task state.
++ */
++void BPF_STRUCT_OPS(kev_enable, struct task_struct *p)
++{
++	bpfland_enable__kev(ctx);
++#ifdef KEV_WITH_FLASH
++	if (cur_mode() == KEV_FLASH) {
++		flash_enable__kev(ctx);
++		return;
++	}
++#endif
++	switch (cur_mode()) {
++	case KEV_BEERLAND:	beerland_enable__kev(ctx); break;
++	case KEV_NEST:		nest_enable__kev(ctx); break;
++	case KEV_FAIR:		scx_bpf_task_set_dsq_vtime(p, fair_vnow); break;
++	default:		cosmos_enable__kev(ctx); break;
++	}
++}
++
++void BPF_STRUCT_OPS(kev_disable, struct task_struct *p)
++{
++	beerland_disable__kev(ctx);
++}
++
++s32 BPF_STRUCT_OPS_SLEEPABLE(kev_init_task, struct task_struct *p, struct scx_init_task_args *args)
++{
++	struct kev_task *t;
++	s32 ret;
++
++	t = bpf_task_storage_get(&kev_task_stor, p, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
++	if (!t)
++		return -ENOMEM;
++	t->owner = cur_mode();
++
++	if ((ret = cosmos_init_task__kev(ctx)))
++		return ret;
++#ifdef KEV_WITH_FLASH
++	if ((ret = flash_init_task__kev(ctx)))
++		return ret;
++#endif
++	if ((ret = beerland_init_task__kev(ctx)) || (ret = nest_init_task__kev(ctx)))
++		return ret;
++	return bpfland_init_task__kev(ctx);
++}
++
++void BPF_STRUCT_OPS(kev_exit_task, struct task_struct *p, struct scx_exit_task_args *args)
++{
++	cosmos_exit_task__kev(ctx);
++	bpfland_exit_task__kev(ctx);
++}
++
++#ifdef KEV_WITH_FLASH
++s32 BPF_STRUCT_OPS(kev_cgroup_init, struct cgroup *cgrp, struct scx_cgroup_init_args *args)
++{
++	return flash_cgroup_init__kev(ctx);
++}
++
++void BPF_STRUCT_OPS(kev_cgroup_set_weight, struct cgroup *cgrp, u32 weight)
++{
++	flash_cgroup_set_weight__kev(ctx);
++}
++
++void BPF_STRUCT_OPS(kev_cgroup_move, struct task_struct *p,
++		    struct cgroup *from, struct cgroup *to)
++{
++	flash_cgroup_move__kev(ctx);
++}
++#endif
++
++s32 BPF_STRUCT_OPS_SLEEPABLE(kev_init)
++{
++	s32 ret;
++
++	if ((ret = scx_bpf_create_dsq(KEV_TOY_DSQ, -1))) {
++		bpf_printk("scx_kev: toy queue init failed: %d", ret);
++		return ret;
++	}
++	if ((ret = scx_bpf_create_dsq(KEV_FAIR_DSQ, -1)) || (ret = scx_bpf_create_dsq(KEV_SJF_DSQ, -1)))
++		return ret;
++	if ((ret = beerland_init__kev(ctx)) || (ret = nest_init__kev(ctx))) {
++		bpf_printk("scx_kev: beerland or nest init failed: %d", ret);
++		return ret;
++	}
++	if ((ret = cosmos_init__kev(ctx))) {
++		bpf_printk("scx_kev: cosmos init failed: %d", ret);
++		return ret;
++	}
++#ifdef KEV_WITH_FLASH
++	if ((ret = flash_init__kev(ctx))) {
++		bpf_printk("scx_kev: flash init failed: %d", ret);
++		return ret;
++	}
++#endif
++	if ((ret = bpfland_init__kev(ctx))) {
++		bpf_printk("scx_kev: bpfland init failed: %d", ret);
++		return ret;
++	}
++	last_mode_printed = cur_mode();
++	bpf_printk("scx_kev: init callback ran, starting with %s (cosmos, bpfland ready)",
++		   kev_name(cur_mode()));
++	return 0;
++}
++
++void BPF_STRUCT_OPS(kev_exit, struct scx_exit_info *ei)
++{
++	bpf_printk("scx_kev: exit callback ran, kind=%d", ei->kind);
++	UEI_RECORD(uei, ei);
++	cosmos_exit__kev(ctx);
++	bpfland_exit__kev(ctx);
++	beerland_exit__kev(ctx);
++	nest_exit__kev(ctx);
++#ifdef KEV_WITH_FLASH
++	flash_exit__kev(ctx);
++#endif
++}
++
++/*
++ * kev_wakes: one record per thread with wake-up counters (pinned by the loader at
++ * /run/kev_bpf/wakes; kev_agent.py's WakeStats reads it). Keep in step with WakeStats.REC.
++ */
++struct kev_wake_rec {
++	u32 tid, pad;
++	u64 woken, same, back, woke, slept;
++};
++
++SEC("iter/task")
++int kev_wakes(struct bpf_iter__task *ctx)
++{
++	struct task_struct *p = ctx->task;
++	struct kev_wake_rec r = {};
++	struct kev_task *t;
++
++	if (!p)
++		return 0;
++	t = bpf_task_storage_get(&kev_task_stor, p, 0, 0);
++	if (!t || !(t->n_woken | t->n_woke))
++		return 0;
++	r.tid = p->pid;
++	r.woken = t->n_woken;
++	r.same = t->n_same;
++	r.back = t->n_back;
++	r.woke = t->n_woke;
++	r.slept = t->n_slept;
++	bpf_seq_write(ctx->meta->seq, &r, sizeof(r));
++	return 0;
++}
++
++#ifdef KEV_WITH_FLASH
++#define KEV_FLASH_CGROUP_OPS							\
++	       .cgroup_init		= (void *)kev_cgroup_init,		\
++	       .cgroup_set_weight	= (void *)kev_cgroup_set_weight,	\
++	       .cgroup_move		= (void *)kev_cgroup_move,
++#else
++#define KEV_FLASH_CGROUP_OPS
++#endif
++
++SCX_OPS_DEFINE(kev_ops,
++	       .select_cpu		= (void *)kev_select_cpu,
++	       .enqueue			= (void *)kev_enqueue,
++	       .dispatch		= (void *)kev_dispatch,
++	       .tick			= (void *)kev_tick,
++	       .runnable		= (void *)kev_runnable,
++	       .running			= (void *)kev_running,
++	       .stopping		= (void *)kev_stopping,
++	       .dequeue			= (void *)kev_dequeue,
++	       .quiescent		= (void *)kev_quiescent,
++	       .set_weight		= (void *)kev_set_weight,
++	       .enable			= (void *)kev_enable,
++	       .disable			= (void *)kev_disable,
++	       .init_task		= (void *)kev_init_task,
++	       .exit_task		= (void *)kev_exit_task,
++	       KEV_FLASH_CGROUP_OPS
++	       .init			= (void *)kev_init,
++	       .exit			= (void *)kev_exit,
++	       .timeout_ms		= 5000,
++	       .name			= "kev");
+diff --git a/scheds/rust/scx_kev/src/bpf/pol_beerland.bpf.c b/scheds/rust/scx_kev/src/bpf/pol_beerland.bpf.c
+new file mode 100644
+index 0000000..357e590
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/pol_beerland.bpf.c
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_kev policy wrapper for upstream scx_beerland (unmodified source, included below).
++ * Its global symbols get the prefix "beerland__" so that all policies can be linked into
++ * the single scx_kev BPF object.
++ */
++#include "kev_policy.h"
++#define uei beerland__uei
++#define uei_dump beerland__uei_dump
++#define uei_dump_len beerland__uei_dump_len
++#define slice_ns beerland__slice_ns
++#define slice_lag beerland__slice_lag
++#define smt_enabled beerland__smt_enabled
++#define numa_enabled beerland__numa_enabled
++#define busy_threshold beerland__busy_threshold
++#define cpu_busy_until_map beerland__cpu_busy_until_map
++#define primary_cpumask beerland__primary_cpumask
++#define primary_all beerland__primary_all
++#define cpu_capacity beerland__cpu_capacity
++#define nr_local_dispatch beerland__nr_local_dispatch
++#define nr_remote_dispatch beerland__nr_remote_dispatch
++#define nr_keep_running beerland__nr_keep_running
++#define cpu_ctx_stor beerland__cpu_ctx_stor
++#define task_ctx_stor beerland__task_ctx_stor
++#define try_lookup_cpu_ctx beerland__try_lookup_cpu_ctx
++#define try_lookup_task_ctx beerland__try_lookup_task_ctx
++#define enable_sibling_cpu beerland__enable_sibling_cpu
++#define enable_primary_cpu beerland__enable_primary_cpu
++#include "kev_beerland_dsq.h"
++#include "../../../scx_beerland/src/bpf/main.bpf.c"
++#include "kev_beerland_post.h"
+diff --git a/scheds/rust/scx_kev/src/bpf/pol_bpfland.bpf.c b/scheds/rust/scx_kev/src/bpf/pol_bpfland.bpf.c
+new file mode 100644
+index 0000000..7a18a45
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/pol_bpfland.bpf.c
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_kev policy wrapper for upstream scx_bpfland (unmodified source, included below).
++ * Generated by gen_wrappers.sh: global symbols are prefixed with "bpfland__" so that
++ * all policies can be linked into the single scx_kev BPF object.
++ */
++#define core_base bpfland__core_base
++#define core_cpus bpfland__core_cpus
++#define core_len bpfland__core_len
++#define counters_stor bpfland__counters_stor
++#define cpu_core bpfland__cpu_core
++#define cpu_kernel_cpustat bpfland__cpu_kernel_cpustat
++#define cpu_kernel_stat bpfland__cpu_kernel_stat
++#define cpu_llc bpfland__cpu_llc
++#define cpu_llc_id bpfland__cpu_llc_id
++#define cpu_llc_size bpfland__cpu_llc_size
++#define cpu_node bpfland__cpu_node
++#define cpu_priority bpfland__cpu_priority
++#define cpu_psi_group bpfland__cpu_psi_group
++#define cpu_queued_bit bpfland__cpu_queued_bit
++#define cpus_ranked bpfland__cpus_ranked
++#define cpu_sugov bpfland__cpu_sugov
++#define cpu_vm_event_state bpfland__cpu_vm_event_state
++#define lag_bound_ns bpfland__lag_bound_ns
++#define llc_base bpfland__llc_base
++#define llc_cpus bpfland__llc_cpus
++#define llc_len bpfland__llc_len
++#define llc_masks bpfland__llc_masks
++#define llc_place_tier bpfland__llc_place_tier
++#define min_granularity_ns bpfland__min_granularity_ns
++#define no_asym_packing bpfland__no_asym_packing
++#define node_base bpfland__node_base
++#define node_cpus bpfland__node_cpus
++#define node_len bpfland__node_len
++#define node_masks bpfland__node_masks
++#define no_eligibility bpfland__no_eligibility
++#define no_preempt bpfland__no_preempt
++#define no_vlag bpfland__no_vlag
++#define no_vtime_borrowing bpfland__no_vtime_borrowing
++#define nr_place_tiers bpfland__nr_place_tiers
++#define place_tier bpfland__place_tier
++#define primary_all bpfland__primary_all
++#define primary_cpus bpfland__primary_cpus
++#define primary_masks bpfland__primary_masks
++#define rotate_ns bpfland__rotate_ns
++#define scratch_masks bpfland__scratch_masks
++#define slice_ns bpfland__slice_ns
++#define smt_enabled bpfland__smt_enabled
++#define stats_enabled bpfland__stats_enabled
++#define task_ctx_stor bpfland__task_ctx_stor
++#define tid_lookup bpfland__tid_lookup
++#define tier_masks bpfland__tier_masks
++#define uei bpfland__uei
++#define uei_dump bpfland__uei_dump
++#define uei_dump_len bpfland__uei_dump_len
++#define vtime_borrowing_ns bpfland__vtime_borrowing_ns
++
++#include "kev_policy.h"
++#include "kev_bpfland.h"
++/* The upstream source with one line changed, written by build.rs. */
++#include "kev_bpfland_main.bpf.c"
++#include "kev_bpfland_post.h"
+diff --git a/scheds/rust/scx_kev/src/bpf/pol_cosmos.bpf.c b/scheds/rust/scx_kev/src/bpf/pol_cosmos.bpf.c
+new file mode 100644
+index 0000000..778085c
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/pol_cosmos.bpf.c
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_kev policy wrapper for upstream scx_cosmos (unmodified source, included below).
++ * Generated by gen_wrappers.sh: global symbols are prefixed with "cosmos__" so that
++ * all policies can be linked into the single scx_kev BPF object.
++ */
++#define all_cpus_same_capacity cosmos__all_cpus_same_capacity
++#define busy_threshold cosmos__busy_threshold
++#define cpu_ctx_stor cosmos__cpu_ctx_stor
++#define cpufreq_enabled cosmos__cpufreq_enabled
++#define cpu_kernel_cpustat cosmos__cpu_kernel_cpustat
++#define cpu_kernel_stat cosmos__cpu_kernel_stat
++#define cpu_llc_id cosmos__cpu_llc_id
++#define cpu_llc_size cosmos__cpu_llc_size
++#define cpu_node_map cosmos__cpu_node_map
++#define cpu_priority cosmos__cpu_priority
++#define cpu_psi_group cosmos__cpu_psi_group
++#define cpu_sugov cosmos__cpu_sugov
++#define cpu_vm_event_state cosmos__cpu_vm_event_state
++#define enable_primary_cpu cosmos__enable_primary_cpu
++#define enable_sibling_cpu cosmos__enable_sibling_cpu
++#define flat_idle_scan cosmos__flat_idle_scan
++#define gpu_enabled cosmos__gpu_enabled
++#define gpu_node_map cosmos__gpu_node_map
++#define gpu_pid_map cosmos__gpu_pid_map
++#define mm_affinity cosmos__mm_affinity
++#define node_ctx_stor cosmos__node_ctx_stor
++#define no_early_clear cosmos__no_early_clear
++#define nonprimary_cpumask cosmos__nonprimary_cpumask
++#define no_wake_sync cosmos__no_wake_sync
++#define nr_event_dispatches cosmos__nr_event_dispatches
++#define nr_ev_sticky_dispatches cosmos__nr_ev_sticky_dispatches
++#define nr_gpu_dispatches cosmos__nr_gpu_dispatches
++#define nr_node_ids cosmos__nr_node_ids
++#define nr_overload_events cosmos__nr_overload_events
++#define numa_enabled cosmos__numa_enabled
++#define overload_thresh_ns cosmos__overload_thresh_ns
++#define perf_config cosmos__perf_config
++#define perf_sticky cosmos__perf_sticky
++#define perf_sticky_threshold cosmos__perf_sticky_threshold
++#define perf_threshold cosmos__perf_threshold
++#define preferred_cpus cosmos__preferred_cpus
++#define preferred_idle_scan cosmos__preferred_idle_scan
++#define primary_all cosmos__primary_all
++#define primary_cpumask cosmos__primary_cpumask
++#define slice_lag cosmos__slice_lag
++#define slice_ns cosmos__slice_ns
++#define smt_enabled cosmos__smt_enabled
++#define task_ctx_stor cosmos__task_ctx_stor
++#define time_preemption cosmos__time_preemption
++#define try_lookup_cpu_ctx cosmos__try_lookup_cpu_ctx
++#define try_lookup_node_ctx cosmos__try_lookup_node_ctx
++#define try_lookup_task_ctx cosmos__try_lookup_task_ctx
++#define uei cosmos__uei
++#define uei_dump cosmos__uei_dump
++#define uei_dump_len cosmos__uei_dump_len
++
++#include "kev_policy.h"
++#include "../../../scx_cosmos/src/bpf/main.bpf.c"
++#include "kev_cosmos_post.h"
+diff --git a/scheds/rust/scx_kev/src/bpf/pol_flash.bpf.c b/scheds/rust/scx_kev/src/bpf/pol_flash.bpf.c
+new file mode 100644
+index 0000000..f634173
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/pol_flash.bpf.c
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_kev policy wrapper for upstream scx_flash (one change made in build.rs, included below).
++ * Generated by gen_wrappers.sh: global symbols are prefixed with "flash__" so that
++ * all policies can be linked into the single scx_kev BPF object.
++ */
++#define cgrp_ctx_stor flash__cgrp_ctx_stor
++#define cpu_ctx_stor flash__cpu_ctx_stor
++#define cpufreq_perf_lvl flash__cpufreq_perf_lvl
++#define enable_primary_cpu flash__enable_primary_cpu
++#define enable_sibling_cpu flash__enable_sibling_cpu
++#define get_nr_online_cpus flash__get_nr_online_cpus
++#define nr_direct_dispatches flash__nr_direct_dispatches
++#define nr_kthread_dispatches flash__nr_kthread_dispatches
++#define nr_online_cpus flash__nr_online_cpus
++#define nr_shared_dispatches flash__nr_shared_dispatches
++#define numa_disabled flash__numa_disabled
++#define numa_timer flash__numa_timer
++#define primary_all flash__primary_all
++#define primary_cpumask flash__primary_cpumask
++#define rr_sched flash__rr_sched
++#define slice_lag flash__slice_lag
++#define slice_lag_scaling flash__slice_lag_scaling
++#define smt_enabled flash__smt_enabled
++#define task_ctx_stor flash__task_ctx_stor
++#define throttle_ns flash__throttle_ns
++#define throttle_timer flash__throttle_timer
++#define tickless_sched flash__tickless_sched
++#define tickless_timer flash__tickless_timer
++#define try_lookup_cgrp_ctx flash__try_lookup_cgrp_ctx
++#define try_lookup_cpu_ctx flash__try_lookup_cpu_ctx
++#define try_lookup_task_ctx flash__try_lookup_task_ctx
++#define uei flash__uei
++#define uei_dump flash__uei_dump
++#define uei_dump_len flash__uei_dump_len
++#define wakeup_throttle flash__wakeup_throttle
++
++#include "kev_policy.h"
++#include "kev_flash_dsq.h"
++#include "kev_flash_main.bpf.c"
++#include "kev_flash_post.h"
+diff --git a/scheds/rust/scx_kev/src/bpf/pol_nest.bpf.c b/scheds/rust/scx_kev/src/bpf/pol_nest.bpf.c
+new file mode 100644
+index 0000000..99eeeea
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf/pol_nest.bpf.c
+@@ -0,0 +1,584 @@
++#include "kev_policy.h"
++#define uei nest__uei
++#define uei_dump nest__uei_dump
++#define uei_dump_len nest__uei_dump_len
++#define p_remove_ns nest__p_remove_ns
++#define r_max nest__r_max
++#define r_impatient nest__r_impatient
++#define slice_ns nest__slice_ns
++#define find_fully_idle nest__find_fully_idle
++#define r_depth nest__r_depth
++#define task_ctx_stor nest__task_ctx_stor
++#define pcpu_ctxs nest__pcpu_ctxs
++#define nr_cpus nest__nr_cpus
++#define primary_cpumask nest__primary_cpumask
++#define reserve_cpumask nest__reserve_cpumask
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * scx_nest from sched-ext/scx v1.0.6 (scheds/c/scx_nest.bpf.c), adapted for scx_kev: current kernel
++ * function names, no statistics, its own queue id, a last runnable task keeps its CPU, and prev keeps
++ * running by a new slice. Placement and compaction are unchanged.
++ */
++/*
++ * As described in [0], a Nest scheduler which encourages task placement on
++ * cores that are likely to be running at higher frequency, based upon recent usage.
++ *
++ * [0]: https://hal.inria.fr/hal-03612592/file/paper.pdf
++ *
++ * It operates as a global weighted vtime scheduler (similarly to CFS), while
++ * using the Nest algorithm to choose idle cores at wakup time.
++ *
++ * It also demonstrates the following niceties.
++ *
++ * - More robust task placement policies.
++ * - Termination notification for userspace.
++ *
++ * While rather simple, this scheduler should work reasonably well on CPUs with
++ * a uniform L3 cache topology. While preemption is not implemented, the fact
++ * that the scheduling queue is shared across all CPUs means that whatever is
++ * at the front of the queue is likely to be executed fairly quickly given
++ * enough number of CPUs.
++ *
++ * Copyright (c) 2023 Meta Platforms, Inc. and affiliates.
++ * Copyright (c) 2023 David Vernet <dvernet@meta.com>
++ * Copyright (c) 2023 Tejun Heo <tj@kernel.org>
++ */
++
++#define TASK_DEAD                       0x00000080
++
++enum {
++	FALLBACK_DSQ_ID		= 1 << 22,
++	MSEC_PER_SEC		= 1000LLU,
++	USEC_PER_MSEC		= 1000LLU,
++	NSEC_PER_USEC		= 1000LLU,
++	NSEC_PER_MSEC		= USEC_PER_MSEC * NSEC_PER_USEC,
++	USEC_PER_SEC		= USEC_PER_MSEC * MSEC_PER_SEC,
++	NSEC_PER_SEC		= NSEC_PER_USEC * USEC_PER_SEC,
++};
++
++#ifndef CLOCK_BOOTTIME
++#define CLOCK_BOOTTIME 7
++#endif
++
++const volatile u64 p_remove_ns = 2 * NSEC_PER_MSEC;
++const volatile u64 r_max = 5;
++const volatile u64 r_impatient = 2;
++const volatile u64 slice_ns = 20ULL * 1000 * 1000; /* SCX_SLICE_DFL */
++const volatile bool find_fully_idle = false;
++const volatile u64 r_depth = 5;
++
++
++// Used for internal tracking.
++static s32 nr_reserved;
++
++static u64 vtime_now;
++UEI_DEFINE(uei);
++
++extern unsigned long CONFIG_HZ __kconfig;
++
++/* Per-task scheduling context */
++struct task_ctx {
++	/*
++	 * A temporary cpumask for calculating a task's primary and reserve
++	 * mask.
++	 */
++	struct bpf_cpumask __kptr *tmp_mask;
++
++	/*
++	 * The number of times that a task observes that its previous core is
++	 * not idle. If this occurs r_impatient times in a row, a core is
++	 * attempted to be retrieved from either the reserve nest, or the
++	 * fallback nest.
++	 */
++	u32 prev_misses;
++
++	/*
++	 * A core that the task is "attached" to, meaning the last core that it
++	 * executed on at least twice in a row, and the core that it first
++	 * tries to migrate to on wakeup. The task only migrates to the
++	 * attached core if it is idle and in the primary nest.
++	 */
++	s32 attached_core;
++
++	/*
++	 * The last core that the task executed on. This is used to determine
++	 * if the task should attach to the core that it will execute on next.
++	 */
++	s32 prev_cpu;
++};
++
++struct {
++	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
++	__uint(map_flags, BPF_F_NO_PREALLOC);
++	__type(key, int);
++	__type(value, struct task_ctx);
++} task_ctx_stor SEC(".maps");
++
++struct pcpu_ctx {
++	/* The timer used to compact the core from the primary nest. */
++	struct bpf_timer timer;
++
++	/* Whether the current core has been scheduled for compaction. */
++	bool scheduled_compaction;
++};
++
++struct {
++	__uint(type, BPF_MAP_TYPE_ARRAY);
++	__uint(max_entries, 1024);
++	__type(key, s32);
++	__type(value, struct pcpu_ctx);
++} pcpu_ctxs SEC(".maps");
++
++const volatile u32 nr_cpus = 1; /* !0 for veristat, set during init. */
++
++private(NESTS) struct bpf_cpumask __kptr *primary_cpumask;
++private(NESTS) struct bpf_cpumask __kptr *reserve_cpumask;
++
++static inline bool vtime_before(u64 a, u64 b)
++{
++	return (s64)(a - b) < 0;
++}
++
++static __always_inline void
++try_make_core_reserved(s32 cpu, struct bpf_cpumask * reserved, bool promotion)
++{
++	s32 tmp_nr_reserved;
++
++	/*
++	 * This check is racy, but that's OK. If we incorrectly fail to promote
++	 * a core to reserve, it's because another context added or removed a
++	 * core from reserved in this small window. It will balance out over
++	 * subsequent wakeups.
++	 */
++	tmp_nr_reserved = nr_reserved;
++	if (tmp_nr_reserved < r_max) {
++		/*
++		 * It's possible that we could exceed r_max for a time here,
++		 * but that should balance out as more cores are either demoted
++		 * or fail to be promoted into the reserve nest.
++		 */
++		__sync_fetch_and_add(&nr_reserved, 1);
++		bpf_cpumask_set_cpu(cpu, reserved);
++	} else {
++		bpf_cpumask_clear_cpu(cpu, reserved);
++	}
++}
++
++static void update_attached(struct task_ctx *tctx, s32 prev_cpu, s32 new_cpu)
++{
++	if (tctx->prev_cpu == new_cpu)
++		tctx->attached_core = new_cpu;
++	tctx->prev_cpu = prev_cpu;
++}
++
++static int compact_primary_core(void *map, int *key, struct bpf_timer *timer)
++{
++	struct bpf_cpumask *primary, *reserve;
++	s32 cpu = bpf_get_smp_processor_id();
++	struct pcpu_ctx *pcpu_ctx;
++
++	/*
++	 * If we made it to this callback, it means that the timer callback was
++	 * never cancelled, and so the core needs to be demoted from the
++	 * primary nest.
++	 */
++	pcpu_ctx = bpf_map_lookup_elem(&pcpu_ctxs, &cpu);
++	if (!pcpu_ctx) {
++		scx_bpf_error("Couldn't lookup pcpu ctx");
++		return 0;
++	}
++	bpf_rcu_read_lock();
++	primary = primary_cpumask;
++	reserve = reserve_cpumask;
++	if (!primary || !reserve) {
++		scx_bpf_error("Couldn't find primary or reserve");
++		bpf_rcu_read_unlock();
++		return 0;
++	}
++
++	bpf_cpumask_clear_cpu(cpu, primary);
++	try_make_core_reserved(cpu, reserve, false);
++	bpf_rcu_read_unlock();
++	pcpu_ctx->scheduled_compaction = false;
++	return 0;
++}
++
++s32 BPF_STRUCT_OPS(nest_select_cpu, struct task_struct *p, s32 prev_cpu,
++		   u64 wake_flags)
++{
++	struct bpf_cpumask *p_mask, *primary, *reserve;
++	s32 cpu;
++	struct task_ctx *tctx;
++	struct pcpu_ctx *pcpu_ctx;
++	bool direct_to_primary = false, reset_impatient = true;
++
++	tctx = bpf_task_storage_get(&task_ctx_stor, p, 0, 0);
++	if (!tctx)
++		return -ENOENT;
++
++	bpf_rcu_read_lock();
++	p_mask = tctx->tmp_mask;
++	primary = primary_cpumask;
++	reserve = reserve_cpumask;
++	if (!p_mask || !primary || !reserve) {
++		bpf_rcu_read_unlock();
++		return -ENOENT;
++	}
++
++	tctx->prev_cpu = prev_cpu;
++
++	bpf_cpumask_and(p_mask, p->cpus_ptr, cast_mask(primary));
++
++	/* First try to wake the task on its attached core. */
++	if (bpf_cpumask_test_cpu(tctx->attached_core, cast_mask(p_mask)) &&
++	    scx_bpf_test_and_clear_cpu_idle(tctx->attached_core)) {
++		cpu = tctx->attached_core;
++		goto migrate_primary;
++	}
++
++	/*
++	 * Try to stay on the previous core if it's in the primary set, and
++	 * there's no hypertwin. If the previous core is the core the task is
++	 * attached to, don't bother as we already just tried that above.
++	 */
++	if (prev_cpu != tctx->attached_core &&
++	    bpf_cpumask_test_cpu(prev_cpu, cast_mask(p_mask)) &&
++	    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
++		cpu = prev_cpu;
++		goto migrate_primary;
++	}
++
++	if (find_fully_idle) {
++		/* Then try any fully idle core in primary. */
++		cpu = scx_bpf_pick_idle_cpu(cast_mask(p_mask),
++					    SCX_PICK_IDLE_CORE);
++		if (cpu >= 0) {
++			goto migrate_primary;
++		}
++	}
++
++	/* Then try _any_ idle core in primary, even if its hypertwin is active. */
++	cpu = scx_bpf_pick_idle_cpu(cast_mask(p_mask), 0);
++	if (cpu >= 0) {
++		goto migrate_primary;
++	}
++
++	if (r_impatient > 0 && ++tctx->prev_misses >= r_impatient) {
++		direct_to_primary = true;
++		tctx->prev_misses = 0;
++	}
++
++	reset_impatient = false;
++
++	/* Then try any fully idle core in reserve. */
++	bpf_cpumask_and(p_mask, p->cpus_ptr, cast_mask(reserve));
++	if (find_fully_idle) {
++		cpu = scx_bpf_pick_idle_cpu(cast_mask(p_mask),
++					    SCX_PICK_IDLE_CORE);
++		if (cpu >= 0) {
++			goto promote_to_primary;
++		}
++	}
++
++	/* Then try _any_ idle core in reserve, even if its hypertwin is active. */
++	cpu = scx_bpf_pick_idle_cpu(cast_mask(p_mask), 0);
++	if (cpu >= 0) {
++		goto promote_to_primary;
++	}
++
++	/* Then try _any_ idle core in the task's cpumask. */
++	cpu = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
++	if (cpu >= 0) {
++		/*
++		 * We found a core that (we didn't _think_) is in any nest.
++		 * This means that we need to either promote the core to the
++		 * reserve nest, or if we're going direct to primary due to
++		 * r_impatient being exceeded, promote directly to primary.
++		 *
++		 * We have to do one final check here to see if the core is in
++		 * the primary or reserved cpumask because we could potentially
++		 * race with the core changing states between AND'ing the
++		 * primary and reserve masks with p->cpus_ptr above, and
++		 * atomically reserving it from the idle mask with
++		 * scx_bpf_pick_idle_cpu(). This is also technically true of
++		 * the checks above, but in all of those cases we just put the
++		 * core directly into the primary mask so it's not really that
++		 * big of a problem. Here, we want to make sure that we don't
++		 * accidentally put a core into the reserve nest that was e.g.
++		 * already in the primary nest. This is unlikely, but we check
++		 * for it on what should be a relatively cold path regardless.
++		 */
++		if (bpf_cpumask_test_cpu(cpu, cast_mask(primary)))
++			goto migrate_primary;
++		else if (bpf_cpumask_test_cpu(cpu, cast_mask(reserve)))
++			goto promote_to_primary;
++		else if (direct_to_primary)
++			goto promote_to_primary;
++		else
++			try_make_core_reserved(cpu, reserve, true);
++		bpf_rcu_read_unlock();
++		return cpu;
++	}
++
++	bpf_rcu_read_unlock();
++	return prev_cpu;
++
++promote_to_primary:
++migrate_primary:
++	if (reset_impatient)
++		tctx->prev_misses = 0;
++	pcpu_ctx = bpf_map_lookup_elem(&pcpu_ctxs, &cpu);
++	if (pcpu_ctx) {
++		if (pcpu_ctx->scheduled_compaction) {
++			if (bpf_timer_cancel(&pcpu_ctx->timer) < 0)
++				scx_bpf_error("Failed to cancel pcpu timer");
++			if (bpf_timer_set_callback(&pcpu_ctx->timer, compact_primary_core))
++				scx_bpf_error("Failed to re-arm pcpu timer");
++			pcpu_ctx->scheduled_compaction = false;
++		}
++	} else {
++		scx_bpf_error("Failed to lookup pcpu ctx");
++	}
++	bpf_cpumask_set_cpu(cpu, primary);
++	/*
++	 * Check to see whether the CPU is in the reserved nest. This can
++	 * happen if the core is compacted concurrently with us trying to place
++	 * the currently-waking task onto it. Similarly, this is the expected
++	 * state of the core if we found the core in the reserve nest and are
++	 * promoting it.
++	 *
++	 * We don't have to worry about racing with any other waking task here
++	 * because we've atomically reserved the core with (some variant of)
++	 * scx_bpf_pick_idle_cpu().
++	 */
++	if (bpf_cpumask_test_cpu(cpu, cast_mask(reserve))) {
++		__sync_sub_and_fetch(&nr_reserved, 1);
++		bpf_cpumask_clear_cpu(cpu, reserve);
++	}
++	bpf_rcu_read_unlock();
++	update_attached(tctx, prev_cpu, cpu);
++	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, 0);
++	return cpu;
++}
++
++void BPF_STRUCT_OPS(nest_enqueue, struct task_struct *p, u64 enq_flags)
++{
++	struct task_ctx *tctx;
++	u64 vtime = p->scx.dsq_vtime;
++
++	if (enq_flags & SCX_ENQ_LAST) {
++		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, enq_flags);
++		return;
++	}
++
++	tctx = bpf_task_storage_get(&task_ctx_stor, p, 0, 0);
++	if (!tctx) {
++		scx_bpf_error("Unable to find task ctx");
++		return;
++	}
++
++	/*
++	 * Limit the amount of budget that an idling task can accumulate
++	 * to one slice.
++	 */
++	if (vtime_before(vtime, vtime_now - slice_ns))
++		vtime = vtime_now - slice_ns;
++
++	scx_bpf_dsq_insert_vtime(p, FALLBACK_DSQ_ID, slice_ns, vtime,
++			       enq_flags);
++}
++
++void BPF_STRUCT_OPS(nest_dispatch, s32 cpu, struct task_struct *prev)
++{
++	struct pcpu_ctx *pcpu_ctx;
++	struct bpf_cpumask *primary, *reserve;
++	s32 key = cpu;
++	bool in_primary;
++
++	primary = primary_cpumask;
++	reserve = reserve_cpumask;
++	if (!primary || !reserve) {
++		scx_bpf_error("No primary or reserve cpumask");
++		return;
++	}
++
++	pcpu_ctx = bpf_map_lookup_elem(&pcpu_ctxs, &key);
++	if (!pcpu_ctx) {
++		scx_bpf_error("Failed to lookup pcpu ctx");
++		return;
++	}
++
++	if (!scx_bpf_dsq_move_to_local(FALLBACK_DSQ_ID, 0)) {
++		in_primary = bpf_cpumask_test_cpu(cpu, cast_mask(primary));
++
++		if (prev && (prev->scx.flags & SCX_TASK_QUEUED) && in_primary) {
++			scx_bpf_task_set_slice(prev, slice_ns);
++			return;
++		}
++
++		if (in_primary) {
++			/*
++			 * Immediately demote a primary core if the previous
++			 * task on it is dying
++			 *
++			 * Note that we elect to not compact the "first" CPU in
++			 * the mask so as to encourage at least one core to
++			 * remain in the nest. It would be better to check for
++			 * whether there is only one core remaining in the
++			 * nest, but BPF doesn't yet have a kfunc for querying
++			 * cpumask weight.
++			 */
++			if ((prev && prev->__state == TASK_DEAD) &&
++			    (cpu != bpf_cpumask_first(cast_mask(primary)))) {
++				bpf_cpumask_clear_cpu(cpu, primary);
++				try_make_core_reserved(cpu, reserve, false);
++			} else  {
++				pcpu_ctx->scheduled_compaction = true;
++				/*
++				 * The core isn't being used anymore. Set a
++				 * timer to remove the core from the nest in
++				 * p_remove if it's still unused by that point.
++				 */
++				bpf_timer_start(&pcpu_ctx->timer, p_remove_ns,
++						BPF_F_TIMER_CPU_PIN);
++			}
++		}
++		return;
++	}
++}
++
++void BPF_STRUCT_OPS(nest_running, struct task_struct *p)
++{
++	/*
++	 * Global vtime always progresses forward as tasks start executing. The
++	 * test and update can be performed concurrently from multiple CPUs and
++	 * thus racy. Any error should be contained and temporary. Let's just
++	 * live with it.
++	 */
++	if (vtime_before(vtime_now, p->scx.dsq_vtime))
++		vtime_now = p->scx.dsq_vtime;
++}
++
++void BPF_STRUCT_OPS(nest_stopping, struct task_struct *p, bool runnable)
++{
++	/* scale the execution time by the inverse of the weight and charge */
++	scx_bpf_task_set_dsq_vtime(p, p->scx.dsq_vtime +
++				    (slice_ns - p->scx.slice) * 100 / p->scx.weight);
++}
++
++s32 BPF_STRUCT_OPS(nest_init_task, struct task_struct *p,
++		   struct scx_init_task_args *args)
++{
++	struct task_ctx *tctx;
++	struct bpf_cpumask *cpumask;
++
++	/*
++	 * @p is new. Let's ensure that its task_ctx is available. We can sleep
++	 * in this function and the following will automatically use GFP_KERNEL.
++	 */
++	tctx = bpf_task_storage_get(&task_ctx_stor, p, 0,
++				    BPF_LOCAL_STORAGE_GET_F_CREATE);
++	if (!tctx)
++		return -ENOMEM;
++
++	cpumask = bpf_cpumask_create();
++	if (!cpumask)
++		return -ENOMEM;
++
++	cpumask = bpf_kptr_xchg(&tctx->tmp_mask, cpumask);
++	if (cpumask)
++		bpf_cpumask_release(cpumask);
++
++	tctx->attached_core = -1;
++	tctx->prev_cpu = -1;
++
++	return 0;
++}
++
++void BPF_STRUCT_OPS(nest_enable, struct task_struct *p)
++{
++	scx_bpf_task_set_dsq_vtime(p, vtime_now);
++}
++
++s32 BPF_STRUCT_OPS_SLEEPABLE(nest_init)
++{
++	struct bpf_cpumask *cpumask;
++	s32 cpu;
++	int err;
++
++	err = scx_bpf_create_dsq(FALLBACK_DSQ_ID, -1);
++	if (err) {
++		scx_bpf_error("Failed to create fallback DSQ");
++		return err;
++	}
++
++	cpumask = bpf_cpumask_create();
++	if (!cpumask)
++		return -ENOMEM;
++	bpf_cpumask_clear(cpumask);
++	cpumask = bpf_kptr_xchg(&primary_cpumask, cpumask);
++	if (cpumask)
++		bpf_cpumask_release(cpumask);
++
++	cpumask = bpf_cpumask_create();
++	if (!cpumask)
++		return -ENOMEM;
++
++	bpf_cpumask_clear(cpumask);
++	cpumask = bpf_kptr_xchg(&reserve_cpumask, cpumask);
++	if (cpumask)
++		bpf_cpumask_release(cpumask);
++
++	bpf_for(cpu, 0, nr_cpus) {
++		s32 key = cpu;
++		struct pcpu_ctx *ctx = bpf_map_lookup_elem(&pcpu_ctxs, &key);
++
++		if (!ctx) {
++			scx_bpf_error("Failed to lookup pcpu_ctx");
++			return -ENOENT;
++		}
++		ctx->scheduled_compaction = false;
++		if (bpf_timer_init(&ctx->timer, &pcpu_ctxs, CLOCK_BOOTTIME)) {
++			scx_bpf_error("Failed to initialize pcpu timer");
++			return -EINVAL;
++		}
++		err = bpf_timer_set_callback(&ctx->timer, compact_primary_core);
++		if (err) {
++			scx_bpf_error("Failed to set pcpu timer callback");
++			return -EINVAL;
++		}
++	}
++
++	return err;
++}
++
++void BPF_STRUCT_OPS(nest_exit, struct scx_exit_info *ei)
++{
++	UEI_RECORD(uei, ei);
++}
++
++SCX_OPS_DEFINE(nest_ops,
++	       .select_cpu		= (void *)nest_select_cpu,
++	       .enqueue			= (void *)nest_enqueue,
++	       .dispatch		= (void *)nest_dispatch,
++	       .running			= (void *)nest_running,
++	       .stopping		= (void *)nest_stopping,
++	       .init_task		= (void *)nest_init_task,
++	       .enable			= (void *)nest_enable,
++	       .init			= (void *)nest_init,
++	       .exit			= (void *)nest_exit,
++	       .flags			= 0,
++	       .name			= "nest");
++
++
++/* Start @p on nest's own clock when nest takes it over. */
++int BPF_STRUCT_OPS(nest_kev_adopt, struct task_struct *p)
++{
++	scx_bpf_task_set_dsq_vtime(p, vtime_now);
++	return 0;
++}
++/* Let this CPU run one task still in nest's queue. */
++__attribute__((noinline)) int nest_kev_pull(void)
++{
++	return scx_bpf_dsq_move_to_local(FALLBACK_DSQ_ID, 0);
++}
+diff --git a/scheds/rust/scx_kev/src/bpf_intf.rs b/scheds/rust/scx_kev/src/bpf_intf.rs
+new file mode 100644
+index 0000000..89355a9
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf_intf.rs
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0
++#![allow(non_upper_case_globals)]
++#![allow(non_camel_case_types)]
++#![allow(non_snake_case)]
++#![allow(dead_code)]
++
++include!(concat!(env!("OUT_DIR"), "/bpf_intf.rs"));
+diff --git a/scheds/rust/scx_kev/src/bpf_skel.rs b/scheds/rust/scx_kev/src/bpf_skel.rs
+new file mode 100644
+index 0000000..fca3034
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpf_skel.rs
+@@ -0,0 +1,2 @@
++// SPDX-License-Identifier: GPL-2.0
++include!(concat!(env!("OUT_DIR"), "/bpf_skel.rs"));
+diff --git a/scheds/rust/scx_kev/src/bpfland.rs b/scheds/rust/scx_kev/src/bpfland.rs
+new file mode 100644
+index 0000000..ed01948
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/bpfland.rs
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// Setup of the bpfland policy, from scx_bpfland's userspace with its default
++// options. Left out: CPU ranking (all CPUs are one tier), the primary domain,
++// and the whole-idle-core hint for SMT, which needs ops.update_idle.
++use std::collections::BTreeMap;
++
++use anyhow::{Result, bail};
++use scx_utils::{NR_CPU_IDS, Topology};
++
++use crate::bpf_skel::types;
++
++const MAX_CPUS: usize = 1024;
++
++// The CPUs grouped by LLC, node or core, numbered densely.
++struct Domains {
++    of_cpu: Vec<i32>,
++    base: Vec<u32>,
++    len: Vec<u32>,
++    cpus: Vec<u16>,
++}
++
++impl Domains {
++    fn new(topo: &Topology, key: impl Fn(&scx_utils::Cpu) -> usize) -> Self {
++        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
++        for cpu in topo.all_cpus.values() {
++            groups.entry(key(cpu)).or_default().push(cpu.id);
++        }
++        let mut d = Domains {
++            of_cpu: vec![0; MAX_CPUS],
++            base: vec![0; MAX_CPUS],
++            len: vec![0; MAX_CPUS],
++            cpus: Vec::with_capacity(MAX_CPUS),
++        };
++        for (dom, cpus) in groups.values().enumerate() {
++            d.base[dom] = d.cpus.len() as u32;
++            d.len[dom] = cpus.len() as u32;
++            for &cpu in cpus {
++                d.of_cpu[cpu] = dom as i32;
++                d.cpus.push(cpu as u16);
++            }
++        }
++        d.cpus.resize(MAX_CPUS, 0);
++        d
++    }
++}
++
++pub fn set_rodata(rodata: &mut types::rodata, topo: &Topology) -> Result<()> {
++    let nr_cpus = *NR_CPU_IDS;
++    if nr_cpus > MAX_CPUS {
++        bail!("{nr_cpus} CPUs, bpfland supports at most {MAX_CPUS}");
++    }
++    rodata.bpfland__slice_ns = 1600 * 1000;
++    rodata.bpfland__lag_bound_ns = 10000 * 1000;
++    rodata.bpfland__min_granularity_ns = 100 * 1000;
++    rodata.bpfland__vtime_borrowing_ns = 20000 * 1000;
++    rodata.bpfland__smt_enabled = false;
++    rodata.bpfland__primary_all = true;
++    rodata.nr_cpus = nr_cpus as u32;
++    // Queued tasks are found by pid: scx_kev does not set SCX_OPS_TID_TO_TASK.
++    rodata.bpfland__tid_lookup = false;
++    for cpu in topo.all_cpus.keys() {
++        rodata.bpfland__primary_cpus[*cpu] = true;
++    }
++
++    let llcs = Domains::new(topo, |cpu| cpu.llc_id);
++    let nodes = Domains::new(topo, |cpu| cpu.node_id);
++    let cores = Domains::new(topo, |cpu| cpu.core_id);
++    for i in 0..MAX_CPUS {
++        rodata.bpfland__cpu_llc[i] = llcs.of_cpu[i];
++        rodata.bpfland__cpu_node[i] = nodes.of_cpu[i];
++        rodata.bpfland__cpu_core[i] = cores.of_cpu[i];
++        rodata.bpfland__llc_base[i] = llcs.base[i];
++        rodata.bpfland__llc_len[i] = llcs.len[i];
++        rodata.bpfland__node_base[i] = nodes.base[i];
++        rodata.bpfland__node_len[i] = nodes.len[i];
++        rodata.bpfland__core_base[i] = cores.base[i];
++        rodata.bpfland__core_len[i] = cores.len[i];
++        rodata.bpfland__llc_cpus[i] = llcs.cpus[i];
++        rodata.bpfland__node_cpus[i] = nodes.cpus[i];
++        rodata.bpfland__core_cpus[i] = cores.cpus[i];
++        // The CPU's number, the layout upstream falls back to.
++        rodata.bpfland__cpu_queued_bit[i] = i as u32;
++    }
++    Ok(())
++}
++
++pub fn set_bss(bss: &mut types::bss, topo: &Topology) {
++    let nr_llcs = topo.all_cpus.values().map(|c| c.llc_id).collect::<std::collections::BTreeSet<_>>().len();
++    bss.bpfland__cpus_ranked = false;
++    bss.bpfland__nr_place_tiers = 1;
++    for llc in nr_llcs..MAX_CPUS {
++        bss.bpfland__llc_place_tier[llc] = u32::MAX;
++    }
++}
+diff --git a/scheds/rust/scx_kev/src/main.rs b/scheds/rust/scx_kev/src/main.rs
+new file mode 100644
+index 0000000..9624e58
+--- /dev/null
++++ b/scheds/rust/scx_kev/src/main.rs
+@@ -0,0 +1,428 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// scx_kev: one sched_ext scheduler with several policies inside it. A
++// userspace agent (Kev) picks which policy makes the scheduling decisions by
++// writing `kev_mode`; switching is a single memory write, no reload.
++//
++//   sudo scx_kev [--mode cosmos]        run the scheduler
++//   scx_kev set bpfland                 switch policy (talks to the running scheduler)
++//   scx_kev status                      show the active policy and counters
++//
++// The per-policy setup below is copied from the upstream scx_cosmos,
++// scx_bpfland and scx_flash userspace (their defaults, without the options), adapted to the
++// prefixed names their globals get inside scx_kev.
++mod bpf_intf;
++mod bpfland;
++mod bpf_skel;
++
++use std::io::{BufRead, BufReader, Write};
++use std::mem::MaybeUninit;
++use std::os::unix::fs::PermissionsExt;
++use std::os::unix::net::{UnixListener, UnixStream};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc;
++use std::time::{Duration, Instant};
++
++use anyhow::{Context, Result, bail};
++use bpf_skel::*;
++use clap::{Parser, Subcommand};
++use libbpf_rs::skel::Skel;
++use libbpf_rs::{MapCore, MapFlags, OpenObject, ProgramInput};
++use log::{info, warn};
++use scx_arena::ArenaLib;
++use scx_utils::libbpf_clap_opts::LibbpfOpts;
++use scx_utils::NR_CPU_IDS;
++use scx_utils::{
++    Topology, UserExitInfo, compat, scx_ops_attach, scx_ops_load, scx_ops_open,
++    try_set_rlimit_infinity, uei_exited, uei_report,
++};
++
++const SOCK_PATH: &str = "/run/scx_kev.sock";
++// The kev_wakes task iterator (wake-up counters for kev_agent), in the bpffs kev_agent/bpf/pin.sh mounts.
++const WAKES_PIN: &str = "/run/kev_bpf/wakes";
++const POLICIES: [&str; 11] =
++    ["fifo", "local", "short", "cosmos", "flash", "bpfland", "beerland", "nest", "fair", "sjf", "pair"];
++const FLASH: usize = 4;
++
++// Arguments of the policies' SEC("syscall") setup programs (their intf.h).
++#[repr(C)]
++struct CosmosDomainArg {
++    cpu_id: i32,
++    sibling_cpu_id: i32,
++}
++#[cfg(feature = "flash")]
++#[repr(C)]
++struct FlashCpuArg {
++    cpu_id: i32,
++}
++#[cfg(feature = "flash")]
++#[repr(C)]
++struct FlashDomainArg {
++    lvl_id: i32,
++    cpu_id: i32,
++    sibling_cpu_id: i32,
++}
++
++#[derive(Debug, Parser)]
++#[command(about = "sched_ext scheduler whose policy is chosen at runtime by Kev")]
++struct Opts {
++    #[command(subcommand)]
++    cmd: Option<Cmd>,
++
++    /// Policy to start with (fifo, local, short, cosmos, bpfland).
++    #[clap(short, long, default_value = "fifo")]
++    mode: String,
++
++    /// Print a trace_pipe debug line every N scheduling decisions (0: only init/exit/switch lines).
++    #[clap(long, default_value = "0")]
++    print_every: u64,
++
++    /// Print counters every N seconds (0: off).
++    #[clap(long, default_value = "0")]
++    stats: u64,
++
++    /// Control socket path.
++    #[clap(long, default_value = SOCK_PATH)]
++    sock: String,
++
++    #[clap(long, default_value = "0")]
++    exit_dump_len: u32,
++
++    #[clap(short, long)]
++    verbose: bool,
++
++    /// Load and verify the BPF programs and run the setup, then exit without attaching.
++    #[clap(long)]
++    verify_only: bool,
++
++    #[clap(flatten, next_help_heading = "Libbpf Options")]
++    libbpf: LibbpfOpts,
++}
++
++#[derive(Debug, Subcommand)]
++enum Cmd {
++    /// Switch the running scheduler to another policy.
++    Set { policy: String },
++    /// Show the running scheduler's policy and counters.
++    Status,
++}
++
++fn parse_policy(s: &str) -> Result<u32> {
++    let mode = match s.parse::<usize>() {
++        Ok(n) if n < POLICIES.len() => n,
++        _ => POLICIES
++            .iter()
++            .position(|&p| p == s)
++            .with_context(|| format!("unknown policy {s:?}; choose one of {}", POLICIES.join(", ")))?,
++    };
++    if mode == FLASH && !cfg!(feature = "flash") {
++        bail!("flash is disabled in this build (cargo feature \"flash\")");
++    }
++    Ok(mode as u32)
++}
++
++fn run_syscall_prog<T>(prog: &mut libbpf_rs::ProgramMut, args: &mut T) -> Result<i32> {
++    let input = ProgramInput {
++        context_in: Some(unsafe {
++            std::slice::from_raw_parts_mut(args as *mut T as *mut u8, std::mem::size_of::<T>())
++        }),
++        ..Default::default()
++    };
++    Ok(prog.test_run(input)?.return_value as i32)
++}
++
++struct Scheduler<'a> {
++    skel: BpfSkel<'a>,
++    struct_ops: Option<libbpf_rs::Link>,
++    _arenalib: ArenaLib,
++}
++
++impl<'a> Scheduler<'a> {
++    fn init(opts: &Opts, open_object: &'a mut MaybeUninit<OpenObject>) -> Result<Self> {
++        try_set_rlimit_infinity();
++        let topo = Topology::new()?;
++        let smt_enabled = topo.smt_enabled;
++        let nr_nodes = topo.nodes.values().filter(|n| !n.all_cpus.is_empty()).count();
++        if nr_nodes > 1 {
++            warn!("{nr_nodes} NUMA nodes: NUMA optimizations of cosmos/flash are off in scx_kev");
++        }
++        let mode = parse_policy(&opts.mode)?;
++
++        let mut skel_builder = BpfSkelBuilder::default();
++        skel_builder.obj_builder.debug(opts.verbose);
++        let open_opts = opts.libbpf.clone().into_bpf_open_opts();
++        let mut skel = scx_ops_open!(skel_builder, open_object, kev_ops, open_opts)?;
++        skel.struct_ops.kev_ops_mut().exit_dump_len = opts.exit_dump_len;
++
++        let rodata = skel.maps.rodata_data.as_mut().unwrap();
++        rodata.print_every = opts.print_every;
++
++        // --- cosmos (defaults of scx_cosmos's options) ---
++        rodata.cosmos__slice_ns = 1000 * 1000;
++        rodata.cosmos__slice_lag = 20000 * 1000;
++        rodata.cosmos__cpufreq_enabled = true;
++        rodata.cosmos__flat_idle_scan = false;
++        rodata.cosmos__smt_enabled = smt_enabled;
++        rodata.cosmos__numa_enabled = false;
++        rodata.cosmos__nr_node_ids = topo.nodes.len() as u32;
++        rodata.cosmos__busy_threshold = 0;
++        rodata.cosmos__overload_thresh_ns = 1000 * 1000;
++        rodata.cosmos__perf_config = 0;
++        rodata.cosmos__perf_sticky = 0;
++        rodata.cosmos__gpu_enabled = false;
++        rodata.cosmos__primary_all = true;
++        let mut cpus: Vec<_> = topo.all_cpus.values().collect();
++        cpus.sort_by_key(|cpu| std::cmp::Reverse(cpu.cpu_capacity));
++        let max_cap = cpus.first().map(|c| c.cpu_capacity).unwrap_or(1).max(1);
++        for (i, cpu) in cpus.iter().enumerate() {
++            rodata.cpu_capacity[cpu.id] = (cpu.cpu_capacity * 1024 / max_cap).clamp(1, 1024) as _;
++            rodata.cosmos__preferred_cpus[i] = cpu.id as u64;
++        }
++        rodata.cosmos__all_cpus_same_capacity = cpus.iter().all(|c| c.cpu_capacity == max_cap);
++        rodata.cosmos__preferred_idle_scan = false;
++
++        // --- flash (defaults of scx_flash's options) ---
++        #[cfg(feature = "flash")]
++        {
++            rodata.debug = false;
++            rodata.flash__smt_enabled = smt_enabled;
++            rodata.flash__numa_disabled = true;
++            rodata.flash__rr_sched = false;
++            rodata.flash__wakeup_throttle = false;
++            rodata.flash__tickless_sched = false;
++            rodata.slice_max = 700 * 1000;
++            rodata.flash__slice_lag = 20000 * 1000;
++            rodata.flash__throttle_ns = 0;
++            rodata.flash__primary_all = true;
++        }
++
++        // --- beerland and nest (their defaults) ---
++        rodata.beerland__slice_ns = 1000 * 1000;
++        rodata.beerland__slice_lag = 20000 * 1000;
++        rodata.beerland__smt_enabled = smt_enabled;
++        rodata.beerland__numa_enabled = false;
++        rodata.beerland__busy_threshold = 0;
++        rodata.beerland__primary_all = true;
++        for cpu in topo.all_cpus.values() {
++            rodata.beerland__cpu_capacity[cpu.id] = cpu.cpu_capacity as _;
++        }
++        rodata.nest__nr_cpus = *NR_CPU_IDS as u32;
++
++        bpfland::set_rodata(rodata, &topo)?;
++
++        // The flags cosmos and flash both set (without per-node idle tracking).
++        let ops = skel.struct_ops.kev_ops_mut();
++        ops.flags = *compat::SCX_OPS_ENQ_EXITING
++            | *compat::SCX_OPS_ENQ_LAST
++            | *compat::SCX_OPS_ENQ_MIGRATION_DISABLED
++            | *compat::SCX_OPS_ALLOW_QUEUED_WAKEUP;
++        info!("scheduler flags: {:#x}", ops.flags);
++
++        skel.maps.bss_data.as_mut().unwrap().kev_mode = mode;
++        let mut skel = scx_ops_load!(skel, kev_ops, uei)?;
++
++        // --- post-load setup, as each upstream scheduler does it ---
++        for node in topo.nodes.values() {
++            for cpu in node.all_cpus.values() {
++                skel.maps.cosmos__cpu_node_map.update(
++                    &(cpu.id as u32).to_ne_bytes(),
++                    &(node.id as u32).to_ne_bytes(),
++                    MapFlags::ANY,
++                )?;
++            }
++        }
++
++        #[cfg(feature = "flash")]
++        {
++            let mut arg = FlashCpuArg { cpu_id: -1 };
++            if run_syscall_prog(&mut skel.progs.flash__enable_primary_cpu, &mut arg)? != 0 {
++                bail!("flash: failed to reset primary domain");
++            }
++            for cpu in 0..*NR_CPU_IDS {
++                if !topo.all_cpus.contains_key(&cpu) {
++                    continue;
++                }
++                let mut arg = FlashCpuArg { cpu_id: cpu as i32 };
++                if run_syscall_prog(&mut skel.progs.flash__enable_primary_cpu, &mut arg)? != 0 {
++                    bail!("flash: failed to add CPU {cpu} to primary domain");
++                }
++            }
++            skel.maps.bss_data.as_mut().unwrap().flash__cpufreq_perf_lvl = 1024;
++        }
++
++        bpfland::set_bss(skel.maps.bss_data.as_mut().unwrap(), &topo);
++
++        if smt_enabled {
++            for (cpu, sibling) in topo.sibling_cpus().iter().enumerate() {
++                let mut c = CosmosDomainArg { cpu_id: cpu as i32, sibling_cpu_id: *sibling };
++                run_syscall_prog(&mut skel.progs.cosmos__enable_sibling_cpu, &mut c)?;
++                #[cfg(feature = "flash")]
++                {
++                    let mut f = FlashDomainArg { lvl_id: 0, cpu_id: cpu as i32, sibling_cpu_id: *sibling };
++                    run_syscall_prog(&mut skel.progs.flash__enable_sibling_cpu, &mut f)?;
++                }
++            }
++        }
++
++        if opts.verify_only {
++            info!("BPF programs loaded and verified; not attaching (--verify-only)");
++            std::process::exit(0);
++        }
++
++        // bpfland's queues live in the arena, which needs its userspace services.
++        let _arenalib =
++            ArenaLib::start(skel.object_mut()).context("starting arena userspace services")?;
++
++        let struct_ops = Some(scx_ops_attach!(skel, kev_ops)?);
++        info!("scx_kev attached, policy {} ({})", POLICIES[mode as usize], mode);
++
++        let _ = std::fs::remove_file(WAKES_PIN);
++        match skel.links.kev_wakes.as_mut() {
++            Some(link) => match link.pin(WAKES_PIN) {
++                Ok(()) => {
++                    use std::os::unix::fs::PermissionsExt;
++                    let _ = std::fs::set_permissions(WAKES_PIN, std::fs::Permissions::from_mode(0o444));
++                    info!("wake-up counters pinned at {WAKES_PIN}");
++                }
++                Err(e) => warn!("could not pin {WAKES_PIN} (kev_agent/bpf/pin.sh mounts its bpffs): {e}"),
++            },
++            None => warn!("the kev_wakes iterator is not attached"),
++        }
++
++        Ok(Self { skel, struct_ops, _arenalib })
++    }
++
++    fn status(&self) -> String {
++        let bss = self.skel.maps.bss_data.as_ref().unwrap();
++        let mode = bss.kev_mode as usize;
++        let counts: Vec<String> = POLICIES
++            .iter()
++            .enumerate()
++            .map(|(i, p)| format!("{p}={}", bss.nr_enqueued[i]))
++            .collect();
++        format!(
++            "policy={} ({}) enqueued[{}] drained={} switches={} handoffs={}",
++            POLICIES.get(mode).unwrap_or(&"?"),
++            mode,
++            counts.join(" "),
++            bss.nr_drained,
++            bss.nr_switches,
++            bss.nr_handoffs
++        )
++    }
++
++    fn set_policy(&mut self, name: &str) -> Result<String> {
++        let mode = parse_policy(name)?;
++        let bss = self.skel.maps.bss_data.as_mut().unwrap();
++        let old = bss.kev_mode;
++        bss.kev_mode = mode;
++        let msg = format!("switched {} -> {}", POLICIES[old as usize], POLICIES[mode as usize]);
++        info!("{msg}");
++        Ok(msg)
++    }
++
++    fn run(&mut self, opts: &Opts, shutdown: Arc<AtomicBool>, rx: mpsc::Receiver<Request>) -> Result<UserExitInfo> {
++        let mut last_stats = Instant::now();
++        while !shutdown.load(Ordering::Relaxed) && !uei_exited!(&self.skel, uei) {
++            match rx.recv_timeout(Duration::from_millis(200)) {
++                Ok(req) => {
++                    let reply = match req.line.split_whitespace().collect::<Vec<_>>()[..] {
++                        ["set", name] => self.set_policy(name).map_err(|e| e.to_string()),
++                        ["status"] => Ok(self.status()),
++                        _ => Err(format!("unknown command {:?}", req.line)),
++                    };
++                    let _ = req.reply.send(match reply {
++                        Ok(s) => format!("ok {s}"),
++                        Err(e) => format!("error {e}"),
++                    });
++                }
++                Err(mpsc::RecvTimeoutError::Timeout) => {}
++                Err(e) => Err(e)?,
++            }
++            if opts.stats > 0 && last_stats.elapsed() >= Duration::from_secs(opts.stats) {
++                info!("{}", self.status());
++                last_stats = Instant::now();
++            }
++        }
++        let _ = self.struct_ops.take();
++        let _ = std::fs::remove_file(WAKES_PIN);
++        uei_report!(&self.skel, uei)
++    }
++}
++
++struct Request {
++    line: String,
++    reply: mpsc::Sender<String>,
++}
++
++fn serve(path: &str, tx: mpsc::Sender<Request>) -> Result<()> {
++    let _ = std::fs::remove_file(path);
++    let listener = UnixListener::bind(path).with_context(|| format!("binding {path}"))?;
++    // Let the sudo user's group (Kev, the benchmark scripts) switch policies without sudo.
++    if let Ok(gid) = std::env::var("SUDO_GID") {
++        let _ = std::os::unix::fs::chown(path, Some(0), gid.parse().ok());
++    }
++    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
++    std::thread::spawn(move || {
++        for stream in listener.incoming().flatten() {
++            let tx = tx.clone();
++            std::thread::spawn(move || {
++                let mut reader = BufReader::new(&stream);
++                let mut line = String::new();
++                if reader.read_line(&mut line).is_ok() {
++                    let (rtx, rrx) = mpsc::channel();
++                    if tx.send(Request { line: line.trim().to_string(), reply: rtx }).is_ok() {
++                        if let Ok(reply) = rrx.recv_timeout(Duration::from_secs(5)) {
++                            let _ = (&stream).write_all(format!("{reply}\n").as_bytes());
++                        }
++                    }
++                }
++            });
++        }
++    });
++    Ok(())
++}
++
++fn client(path: &str, line: &str) -> Result<()> {
++    let mut stream = UnixStream::connect(path)
++        .with_context(|| format!("is scx_kev running? cannot connect to {path}"))?;
++    stream.write_all(format!("{line}\n").as_bytes())?;
++    let mut reply = String::new();
++    BufReader::new(&stream).read_line(&mut reply)?;
++    print!("{reply}");
++    if reply.starts_with("error") {
++        std::process::exit(1);
++    }
++    Ok(())
++}
++
++fn main() -> Result<()> {
++    let opts = Opts::parse();
++    match &opts.cmd {
++        Some(Cmd::Set { policy }) => return client(&opts.sock, &format!("set {policy}")),
++        Some(Cmd::Status) => return client(&opts.sock, "status"),
++        None => {}
++    }
++
++    simplelog::TermLogger::init(
++        if opts.verbose { simplelog::LevelFilter::Debug } else { simplelog::LevelFilter::Info },
++        simplelog::ConfigBuilder::new().set_time_level(simplelog::LevelFilter::Error).build(),
++        simplelog::TerminalMode::Stderr,
++        simplelog::ColorChoice::Auto,
++    )?;
++
++    let shutdown = Arc::new(AtomicBool::new(false));
++    let s = shutdown.clone();
++    ctrlc::set_handler(move || s.store(true, Ordering::Relaxed))?;
++
++    let (tx, rx) = mpsc::channel();
++    serve(&opts.sock, tx)?;
++
++    let mut open_object = MaybeUninit::uninit();
++    let mut sched = Scheduler::init(&opts, &mut open_object)?;
++    let res = sched.run(&opts, shutdown, rx);
++    let _ = std::fs::remove_file(&opts.sock);
++    info!("scx_kev detached");
++    res.map(|_| ())
++}
